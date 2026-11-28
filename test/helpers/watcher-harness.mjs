@@ -20,7 +20,7 @@ export const WORKING_SCREEN = "\\xe2\\x9c\\xbb Wibbling\\xe2\\x80\\xa6 \\n" + ID
 
 export function runWatcher({ tokens, idleMin = null, marker = false, markerAgeMin = null, nudgeRecord = null, nudgeRecordAgeMin = null,
   screen = IDLE_SCREEN, extraArgs = [], seconds = 5, mutate = null, prefillLogBytes = 0, staleLog1 = false, watcherTmpUnwritable = false, termWatcherOnly = false, noPane = false, noFleetClient = false, fleetViaBin = false, gateDirWithoutCost = false,
-  startedAtMin = 120, wiredAtMin = null, wiredStamp = null, excluded = null }) {
+  startedAtMin = 120, wiredAtMin = null, wiredStamp = null, excluded = null, gateBody = null, env = {} }) {
   const base = mkdtempSync(join(tmpdir(), "watch-harness-"))
   const home = join(base, "home"), proj = join(base, "proj"), bin = join(base, "bin")
   // A temp dir the WATCHER cannot create its no-dedupe dir in (chmod 555 blocks a non-root writer;
@@ -103,7 +103,16 @@ exec ${real} "$@"
   // termWatcherOnly: `timeout --foreground` signals the watcher's bash ALONE, not its children —
   // the shape of a plain `kill <pid>`, which a group-wide TERM (the default) cannot reproduce.
   // gateDirWithoutCost: the gate and its two required neighbours copied alone, without handoff-cost.mjs.
+  // gateBody: a stand-in clear-gate.mjs (e.g. one that never exits), beside the real presence and
+  // turn-state checks the watcher refuses to start without.
   let gate = GATE
+  if (gateBody != null) {
+    const gd = join(base, "gate")
+    mkdirSync(gd)
+    for (const f of ["presence.mjs", "turn-state.mjs"]) copyFileSync(join(dirname(GATE), f), join(gd, f))
+    writeFileSync(join(gd, "clear-gate.mjs"), gateBody)
+    gate = join(gd, "clear-gate.mjs")
+  }
   if (gateDirWithoutCost) {
     const gd = join(base, "gate")
     mkdirSync(gd)
@@ -111,7 +120,7 @@ exec ${real} "$@"
     gate = join(gd, "clear-gate.mjs")
   }
   const run = spawnSync("timeout", [...(termWatcherOnly ? ["--foreground"] : []), String(seconds), "bash", WATCHER, "--dir", proj, "--interval", "1", "--gate", gate, ...extraArgs], {
-    env: { ...process.env, HOME: home, TMPDIR: roTmp ?? base, PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8",
+    env: { ...process.env, HOME: home, TMPDIR: roTmp ?? base, PATH: `${bin}:${process.env.PATH}`, ...env }, encoding: "utf8",
   })
   const log = existsSync(join(hd, "auto-clear.log")) ? readFileSync(join(hd, "auto-clear.log"), "utf8") : ""
   const excludedPath = join(hd, `.excluded-${S8}`)

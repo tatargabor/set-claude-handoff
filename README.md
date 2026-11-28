@@ -186,6 +186,18 @@ and at the top of every pass: past the cap `auto-clear.log` is renamed to `auto-
 Measured 2026-11-23: one consumer tree's log had grown to 47 MB / 236 385 lines, one session's
 identical verdict appearing 879× in its last 3000 lines.
 
+**A hung helper costs one round, not a day.** Every `node` and `python3` helper the watcher runs
+(the gate, the presence and turn checks, the ledger, the cost log, the fleet client) is cut off
+after `--helper-timeout` seconds (default 30; TERM, then KILL 5 s later), and a
+`timeout  node clear-gate.mjs ran past 30s — killed` line is logged; that round treats the call
+as failed and the loop goes on. The started line names the bound (`helper-timeout=30s via
+timeout`, or `via watchdog` where there is no `timeout(1)`). Measured 2026-11-28: four watchers
+each sat on one gate call that never returned, for 21 to 70 hours, with nothing logged, and a
+session in one of those trees ran on to 518k and was compacted natively. Reproduced the same day:
+4 hangs in 26 298 back-to-back gate runs on Node 25.6.1 (about 1 in 6 600), each process at 0 % CPU
+with three threads left (main, one V8 worker, the inspector's signal thread), all in a futex wait,
+which looks like a hang in Node's own teardown rather than in the gate. A TERM ends it.
+
 **Opting a session out:** create `.no-autoclear-<session8>` in the repo's `.set/handoff/`
 (`session8` = first 8 alphanumeric characters of the session id, shown in the statusline) —
 the gate refuses to clear that session whatever else holds. Delete the file to re-arm. Ask the
