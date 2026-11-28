@@ -31,8 +31,24 @@ export const HUMAN_EVIDENCE = new Set(["human-typed", "human-picked", "human-dic
 export const HUMAN_INPUT = new Set([...HUMAN_EVIDENCE, "directive"])
 export const TYPED_WINDOW_MS = 15 * 60_000
 
+/**
+ * The judge's prompt is self-contained (judge.mjs builds every instruction into it), so it starts
+ * LEAN: no settings sources, MCP servers, tools, hooks, skills or session file, and a one-line
+ * system prompt. Measured 2026-11-28 on haiku: a default `claude -p` start wrote ~43k context tokens
+ * into the cache before the prompt (global CLAUDE.md, skill list, MCP, tool schemas) — 0.0065 USD
+ * a call — and the global instructions pulled set-core's classifier verdict wrong 6/20; lean it
+ * wrote ~1k, 0.0001–0.0004 USD, 20/20 right. `--effort low` is explicit, so the machine's
+ * modelSettings cannot raise a classification call to "high".
+ */
+export const JUDGE_SYSTEM_PROMPT = "You are a strict JSON classifier. Follow the user message exactly and reply with only the JSON object it asks for."
+
 export const DEFAULTS = Object.freeze({
-  judgeCommand: ["claude", "-p", "--model", "haiku", "--output-format", "json"],
+  judgeCommand: [
+    "claude", "-p", "--model", "haiku", "--effort", "low", "--output-format", "json",
+    "--strict-mcp-config", "--tools", "", "--setting-sources", "", "--disable-slash-commands",
+    "--settings", '{"disableAllHooks":true}', "--no-session-persistence",
+    "--system-prompt", JUDGE_SYSTEM_PROMPT,
+  ],
   judgeTimeoutSec: 45,
   maxAutoContinues: 3,
   maxAutoAnswers: 8,

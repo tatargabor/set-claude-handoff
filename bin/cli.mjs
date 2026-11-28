@@ -280,7 +280,7 @@ Next, merge YOURSELF (init never touches these — they are consumer-owned):
 2. .claude/handoff.profile.md — an "## Autopilot" section with ONE json block (defaults shown;
    omit the section to run on defaults — the hooks say so in their verdicts):
      \`\`\`json
-     { "judgeCommand": ["claude", "-p", "--model", "haiku", "--output-format", "json"],
+     { "judgeCommand": ["claude","-p","--model","haiku","--effort","low","--output-format","json","--strict-mcp-config","--tools","","--setting-sources","","--disable-slash-commands","--settings","{\\"disableAllHooks\\":true}","--no-session-persistence","--system-prompt","You are a strict JSON classifier. Follow the user message exactly and reply with only the JSON object it asks for."],
        "judgeTimeoutSec": 45, "maxAutoContinues": 3, "maxAutoAnswers": 8,
        "denyList": [], "replaceDefaultDenyList": false, "directivePatterns": [],
        "charterChars": 1500, "alignment": true, "minQuoteChars": 12 }

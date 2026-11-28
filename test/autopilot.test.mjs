@@ -524,3 +524,21 @@ test("shapeOf keeps the escapes and replaces visible text by its length — the 
   assert.equal(shapeOf("\x1b]0;title\x07\x1b(B\x0fab"), "\\e]…\\e(B\\x0f‹2›")
   assert.doesNotMatch(shapeOf("my password is hunter2"), /hunter2|password/)
 })
+
+test("the judge starts lean — a default `claude -p` wrote ~43k context tokens per call and the global instructions pulled set-core's verdict wrong 6/20 (measured 2026-11-28)", () => {
+  const argv = DEFAULTS.judgeCommand
+  const value = (flag) => { const i = argv.indexOf(flag); return i < 0 ? undefined : argv[i + 1] }
+  assert.equal(argv[0], "claude")
+  assert.ok(argv.includes("-p") && argv.includes("--strict-mcp-config") && argv.includes("--no-session-persistence") && argv.includes("--disable-slash-commands"))
+  assert.equal(value("--tools"), "", "no tool schemas")
+  assert.equal(value("--setting-sources"), "", "no user/project settings, so no global CLAUDE.md")
+  assert.deepEqual(JSON.parse(value("--settings")), { disableAllHooks: true })
+  assert.equal(value("--output-format"), "json", "runJudge unwraps the json envelope")
+  assert.match(value("--effort"), /^(low|medium)$/, "explicit, so the machine's modelSettings cannot raise it")
+  assert.ok(value("--system-prompt")?.length > 0, "a one-line system prompt replaces the default one")
+  // init prints the defaults for the profile from this same constant — they cannot drift apart
+  const help = readFileSync(fileURLToPath(new URL("../bin/cli.mjs", import.meta.url)), "utf8")
+  const printed = help.match(/"judgeCommand": (\[.*\]),/)
+  assert.ok(printed, "init's profile help prints judgeCommand")
+  assert.deepEqual(JSON.parse(printed[1].replace(/\\\\/g, "\\")), argv)
+})
