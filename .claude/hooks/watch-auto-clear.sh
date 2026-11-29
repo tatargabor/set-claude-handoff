@@ -84,8 +84,11 @@
 #                 again only after it answered, at most 3 times. Same presence gate; a working turn is
 #                 waited out (no Escape for a nudge).
 #
-#   --idle-minutes M / --idle-floor N   the WARM-IDLE trigger (change warm-idle-rotation), defaults 48 and
-#                 200000 in the gate, 0 disables. The runtime compacts an idle 200k+ session by itself at
+#   --idle-minutes M / --idle-floor N / --armed-idle-floor P   the WARM-IDLE trigger (change
+#                 warm-idle-rotation), defaults 48, 200000 and 200000 in the gate, 0 disables.
+#                 A session with a FRESH handoff is judged against P, not N: its handoff cost is
+#                 already paid, so a raised N (pricing the ask) must not hold its clear (B-270).
+#                 The runtime compacts an idle 200k+ session by itself at
 #                 ~53.8 min after its last request, a race no size threshold can win. A session idle for M
 #                 minutes at ≥ N tokens is asked for its handoff (the arm-nudge record, with the word
 #                 warm-idle) and, once armed by its own last act, cleared. Never with an Escape: the turn
@@ -117,18 +120,24 @@
 #   <root>/.set/handoff/auto-clear.log     one line per verdict
 set -u
 
-ARM_NUDGE="true"; NUDGE_RATIO=""; IDLE_MINUTES=""; IDLE_FLOOR=""
+ARM_NUDGE="true"; NUDGE_RATIO=""; IDLE_MINUTES=""; IDLE_FLOOR=""; ARMED_IDLE_FLOOR=""
 WARM_MISSED=" "   # sessions whose missed warm window was logged (a string set: macOS bash 3.2 has no -A)
 DIR=""; INTERVAL=60; THRESHOLD=""; FRESHNESS=""; BG="false"; AFTER=""; AFTER_GIVEN=0; STAMP_MODE=0; WIRED_MS=""; GATE=""; DRY=0; LOG_MAX_KB=""
 HELPER_TIMEOUT=30
 CONTINUE_PROMPT=""; CONTINUE_DELAY=20; AUTOPILOT=0; COMPACT_BG="false"; COMPACT_THRESHOLD=""
 COMPACT_CONTINUE="Continue after an automatic /compact (compact-on-background): your background agents are still running and will notify you. Re-read your own handoff file in full, then continue its CURRENT next step - a later UPDATE section supersedes earlier next steps, and a step marked done is never redone. Write a fresh handoff before the context fills again."
 DEFAULT_CONTINUE="Autopilot continue after an automatic /clear (auto-continue): read the reloaded handoff file in full - it is THIS session's own thread. Continue with its CURRENT next step - a later UPDATE section supersedes the original next-steps list, and a step marked done is never redone. A project-level goal or plan file is context, not a work queue: never take over a step or lane another session owns. Stop and wait only at a decision that the thread's recorded human direction does not already answer - ask it on its own line starting with NEED INPUT: so the keep-going hook lets the stop through."
-# After a WARM-IDLE clear the session was not working: its turn had ended and it was waiting for
-# the user. Continuing "the next step" there would start work nobody asked for, so the prompt opens
-# with a marker the user sees in the pane, and the session only says what it was waiting for.
-# (Owner request 2026-11-24.) --idle-continue overrides it; `default` selects this text.
-DEFAULT_IDLE_CONTINUE="WAITING FOR THE USER - this session was cleared after an idle wait (warm-idle): its last turn had ended and it was waiting for the user, not working. Read the reloaded handoff file in full - it is THIS session's own thread. Do NOT start or continue any work. Reply with one short message: on its own first line starting with NEED INPUT:, say what you were waiting for (the open question or decision from the handoff), then stop."
+# After a WARM-IDLE clear the session was not working: its turn had ended in a wait. Continuing
+# "the next step" there would start work nobody asked for (owner request 2026-11-24), but ASSERTING
+# "waiting for the user" parked sessions whose handoff waited on a running agent or a bus notice
+# (B-277, measured 2026-11-29: the session obeyed the prompt, wrote a NEED INPUT line that asked
+# nothing, and the owner had to type 'continue'). So the handoff decides what the wait was on:
+# NEED INPUT only for an open owner question or decision; anything else the handoff waits on
+# (a process, a fleet agent, a bus notice) is re-armed as the handoff says and named on a
+# WAITING ON: line, which the fleet does not count as an owner handover (set-core state.py
+# matches only NEED INPUT / ALL DONE) and the keep-going hook lets through. --idle-continue
+# overrides it; `default` selects this text.
+DEFAULT_IDLE_CONTINUE="IDLE WAIT RELOADED - this session was cleared after an idle wait (warm-idle): its last turn had ended in a wait, not in work. Read the reloaded handoff file in full - it is THIS session's own thread, and IT names what the wait was on. Do NOT start any new work; the only acting allowed is re-arming a wait the handoff already records. Reply with one short message whose own first line names the wait, then stop: NEED INPUT: <the open question or decision the handoff puts to the owner> - only when the handoff waits on the owner's answer; or WAITING ON: <the process, fleet agent or bus notice the handoff waits for> - re-arm that wait exactly as the handoff says (check the pid, restart the background watch) before you stop. The fleet counts only NEED INPUT as a handover to the owner; WAITING ON parks this session on its wait, and the keep-going hook lets both markers through."
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) DIR="$2"; shift 2;;
@@ -148,6 +157,7 @@ while [ $# -gt 0 ]; do
     --nudge-ratio) NUDGE_RATIO="$2"; shift 2;;
     --idle-minutes) IDLE_MINUTES="$2"; shift 2;;
     --idle-floor) IDLE_FLOOR="$2"; shift 2;;
+    --armed-idle-floor) ARMED_IDLE_FLOOR="$2"; shift 2;;
     --log-max-kb) LOG_MAX_KB="$2"; shift 2;;
     --helper-timeout) HELPER_TIMEOUT="$2"; shift 2;;
     --dry-run) DRY=1; shift;;
@@ -904,7 +914,7 @@ is_descendant() {
 if [ "$AFTER_GIVEN" = "1" ]; then AFTER_LABEL="$AFTER"
 elif [ "$STAMP_MODE" = "1" ]; then AFTER_LABEL="wired${WIRED_MS:+ $(ms_to_iso "$WIRED_MS")}"
 else AFTER_LABEL="any"; fi
-log "watcher started dir=$DIR interval=${INTERVAL}s threshold=${THRESHOLD:-default} bg-blocks=$BG started-after=$AFTER_LABEL dry-run=$DRY auto-continue=$([ -n "$CONTINUE_PROMPT" ] && echo on || echo off) autopilot=$([ "$AUTOPILOT" = "1" ] && echo on || echo off) compact-on-background=$([ "$COMPACT_BG" = "true" ] && echo "on (≥ ${COMPACT_THRESHOLD:-default})" || echo off) arm-nudge=$([ "$ARM_NUDGE" = "true" ] && echo "on (ratio ${NUDGE_RATIO:-default})" || echo off) warm-idle=$([ "${IDLE_MINUTES:-48}" = "0" ] || [ "${IDLE_FLOOR:-200000}" = "0" ] && echo off || echo "on (${IDLE_MINUTES:-48} min, floor ${IDLE_FLOOR:-200000})") helper-timeout=$([ "$HELPER_TIMEOUT" = "0" ] && echo "OFF (unbounded)" || echo "${HELPER_TIMEOUT}s via ${TIMEOUT_BIN:-watchdog}")"
+log "watcher started dir=$DIR interval=${INTERVAL}s threshold=${THRESHOLD:-default} bg-blocks=$BG started-after=$AFTER_LABEL dry-run=$DRY auto-continue=$([ -n "$CONTINUE_PROMPT" ] && echo on || echo off) autopilot=$([ "$AUTOPILOT" = "1" ] && echo on || echo off) compact-on-background=$([ "$COMPACT_BG" = "true" ] && echo "on (≥ ${COMPACT_THRESHOLD:-default})" || echo off) arm-nudge=$([ "$ARM_NUDGE" = "true" ] && echo "on (ratio ${NUDGE_RATIO:-default})" || echo off) warm-idle=$([ "${IDLE_MINUTES:-48}" = "0" ] || [ "${IDLE_FLOOR:-200000}" = "0" ] && echo off || echo "on (${IDLE_MINUTES:-48} min, floor ${IDLE_FLOOR:-200000}, armed floor ${ARMED_IDLE_FLOOR:-200000})") helper-timeout=$([ "$HELPER_TIMEOUT" = "0" ] && echo "OFF (unbounded)" || echo "${HELPER_TIMEOUT}s via ${TIMEOUT_BIN:-watchdog}")"
 # Heartbeat, every pass, in every watched tree that has a handoff dir (the main tree always). keep-going
 # reads it to know a watcher acts on its handoff demand when no per-repo watcher file exists. Only the
 # mtime counts; the body names who wrote it.
@@ -959,6 +969,7 @@ while :; do
     else gate_args+=(--nudge-ratio 0); fi
     [ -n "$IDLE_MINUTES" ] && gate_args+=(--idle-minutes "$IDLE_MINUTES")
     [ -n "$IDLE_FLOOR" ] && gate_args+=(--idle-floor "$IDLE_FLOOR")
+    [ -n "$ARMED_IDLE_FLOOR" ] && gate_args+=(--armed-idle-floor "$ARMED_IDLE_FLOOR")
     verdict=$(node "$GATE" "${gate_args[@]}" 2>/dev/null) || { log "skip  $sid  gate errored"; continue; }
     eligible=$(printf '%s' "$verdict" | jq -r '.eligible // false')
     failed=$(printf '%s' "$verdict" | jq -r '[.gates[] | select(.ok == false) | .name + ":" + .detail] | join("; ")')

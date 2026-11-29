@@ -27,6 +27,14 @@ test("a marker merely MENTIONED mid-sentence does not count — only a line that
   assert.equal(decideStop({ ...base, message: "I will write NEED INPUT: lines when needed." }).block, true)
 })
 
+test("a WAITING ON line stops the session — B-277: a warm-idle reload parked on a process, fleet agent or bus notice re-arms that wait and must not be told to keep working", () => {
+  // The re-armed wait: the handoff named a fleet agent pid, the reload checked it and parked.
+  assert.equal(decideStop({ ...base, message: "WAITING ON: fleet agent pid 4242 (ps -p says running); watch re-armed, no other work." }).block, false)
+  assert.equal(decideStop({ ...base, message: "**WAITING ON:** the box-free notice on the shared test machine" }).block, false, "markdown-wrapped marker")
+  // A wait the session only TALKS about is not a stop: the marker must start its own line.
+  assert.equal(decideStop({ ...base, message: "Next I will end on a WAITING ON: line once the agent finishes." }).block, true)
+})
+
 test("background tasks running ⇒ the stop is allowed (their notification wakes the session)", () => {
   assert.equal(decideStop({ ...base, backgroundTasks: [{ id: "b1" }] }).block, false)
 })

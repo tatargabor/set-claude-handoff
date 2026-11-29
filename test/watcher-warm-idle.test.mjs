@@ -55,23 +55,28 @@ test("a warm-idle clear logs what its handoff turn cost and records it for the p
   assert.match(r.log, /^\S+ cost  \S+  handoff turn: \d+ requests, cache write \d+, cache read \d+, output \d+ ≈ \d+ input-token equivalents; .*\(trigger=warm-idle\)/m, r.log)
 })
 
-test("after a warm-idle clear the auto-continue opens with WAITING FOR THE USER and asks for no work — owner request 2026-11-24: a session cleared because it sat idle was waiting for the user, so the user must see that it is their turn", () => {
+test("after a warm-idle clear the auto-continue opens with IDLE WAIT RELOADED and lets the handoff decide the wait — B-277: asserting 'waiting for the user' parked sessions whose handoff waited on a running agent, so the owner had to type 'continue'", () => {
   // The fresh session id appears after the clear, as the runtime rewrites its record.
   const mutate = `sleep 1.5; f="$TMPDIR/home/.claude/sessions/424242.json"; jq '.sessionId="cafebabe-0000-1111-2222-333344445555"' "$f" > "$f.t" && mv "$f.t" "$f"`
   const r = runWatcher({ tokens: 250_000, idleMin: 49, marker: true, seconds: 6, mutate, extraArgs: ["--auto-continue", "default", "--continue-delay", "1"] })
   const typed = r.keys.find((k) => k.startsWith("-t fake:0.0 -l ") && !k.endsWith("/clear"))
   assert.ok(typed, `a continue prompt was typed:\n${JSON.stringify(r.keys)}\n${r.log}`)
-  assert.match(typed, /^-t fake:0\.0 -l WAITING FOR THE USER - /)
-  assert.match(typed, /Do NOT start or continue any work/)
+  assert.match(typed, /^-t fake:0\.0 -l IDLE WAIT RELOADED - /)
+  assert.match(typed, /Do NOT start any new work/)
+  // The handoff decides: an owner question ends on NEED INPUT, anything else on WAITING ON.
+  assert.match(typed, /NEED INPUT: <the open question or decision/)
+  assert.match(typed, /WAITING ON: <the process, fleet agent or bus notice/)
+  assert.match(typed, /re-arm that wait exactly as the handoff says/)
+  assert.doesNotMatch(typed, /Do NOT start or continue any work/, "the old 2026-11-24 text forbade even re-arming the wait")
   assert.doesNotMatch(typed, /Continue with its CURRENT next step/, "not the working-session continue")
 })
 
 test("a warm-idle continue that WAS submitted is confirmed on the first try and gets no extra Enter — measured 2026-11-24 12:46:56Z on a fleet seat: the check looked for the working-continue text, logged UNCONFIRMED and pressed Enter twice more into a session already answering", () => {
   // The fresh transcript carries the idle prompt as a user string entry, as the real one did.
   const mutate = `sleep 1.5; f="$TMPDIR/home/.claude/sessions/424242.json"; jq '.sessionId="cafebabe-0000-1111-2222-333344445555"' "$f" > "$f.t" && mv "$f.t" "$f"
-printf '{"type":"user","message":{"role":"user","content":"WAITING FOR THE USER - this session was cleared after an idle wait (warm-idle)"}}\\n' >> "$TDIR/cafebabe-0000-1111-2222-333344445555.jsonl"`
+printf '{"type":"user","message":{"role":"user","content":"IDLE WAIT RELOADED - this session was cleared after an idle wait (warm-idle)"}}\\n' >> "$TDIR/cafebabe-0000-1111-2222-333344445555.jsonl"`
   const r = runWatcher({ tokens: 250_000, idleMin: 49, marker: true, seconds: 16, mutate, extraArgs: ["--auto-continue", "default", "--continue-delay", "1"] })
-  const typedAt = r.keys.findIndex((k) => k.startsWith("-t fake:0.0 -l WAITING FOR THE USER"))
+  const typedAt = r.keys.findIndex((k) => k.startsWith("-t fake:0.0 -l IDLE WAIT RELOADED"))
   assert.ok(typedAt >= 0, `the idle continue was typed:\n${JSON.stringify(r.keys)}\n${r.log}`)
   assert.deepEqual(r.keys.slice(typedAt + 1), ["-t fake:0.0 Enter"], `one Enter after the prompt, no retry:\n${JSON.stringify(r.keys)}\n${r.log}`)
   assert.match(r.log, /CONTINUE confirmed  prompt submitted \(try 1\)/, r.log)
@@ -84,7 +89,7 @@ test("a SIZE clear keeps the working-session continue — only a warm-idle clear
   const typed = r.keys.find((k) => k.startsWith("-t fake:0.0 -l ") && !k.endsWith("/clear"))
   assert.ok(typed, `a continue prompt was typed:\n${JSON.stringify(r.keys)}\n${r.log}`)
   assert.match(typed, /Continue with its CURRENT next step/)
-  assert.doesNotMatch(typed, /WAITING FOR THE USER/)
+  assert.doesNotMatch(typed, /IDLE WAIT RELOADED/)
 })
 
 test("payback: once the fresh session has made 20 requests, the recorded clear is priced against its handoff cost and the record is removed", () => {
