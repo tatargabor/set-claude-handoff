@@ -56,7 +56,7 @@ test("AC-3: a 150k session idle 50 min → nothing due, and the verdict names th
   assert.equal(r.idle.due, false)
   assert.match(r.idle.reason, /floor 200000/)
   assert.equal(r.eligible, false)
-  assert.match(r.gates.find((g) => g.name === "tokens").detail, /warm-idle: 150000 < floor 200000/)
+  assert.match(r.gates.find((g) => g.name === "tokens").detail, /warm-idle: 150000 < armed floor 200000/)
 })
 
 test("AC-4: idle 55 min with no armed handoff → no clear and no nudge (the runtime's compaction is under way); the reason says the warm window was missed", () => {
@@ -101,6 +101,52 @@ test("a handoff written after a warm-idle nudge is cleared at once, not 48 minut
   writeFileSync(join(s.dir, NUDGE_PREFIX + S8), "2026-11-23T20:00:00Z /handoff\n")
   utimesSync(join(s.dir, NUDGE_PREFIX + S8), new Date(s.lastAt - 5 * MIN), new Date(s.lastAt - 5 * MIN))
   assert.equal(run(s).eligible, false)
+})
+
+// B-270 (measured 2026-11-28): a 267k session with a FRESH marker was never cleared by a watcher
+// running --idle-floor 300000 — "267055 < floor 300000" for ever — and at the 1 h cache TTL it
+// cold-wrote 267k (×2 weighted ≈ 534k) where clear + idle-continue costs ≈ 160k. The handoff is
+// already written, so the raised floor (which prices the ASK) must not hold an ARMED session.
+test("an ARMED 267k session under a watcher's --idle-floor 300000 is still due: the armed floor 200000 judges it", () => {
+  const s = session({ tokens: 267_000, idleMin: 49 })
+  arm(s.dir, s.lastAt)
+  const r = run(s, { idleFloor: 300_000 })
+  assert.equal(r.idle.due, true, r.idle.reason)
+  assert.match(r.idle.reason, /armed floor 200000/)
+  assert.equal(r.eligible, true, JSON.stringify(r.gates))
+  assert.equal(r.trigger, "warm-idle")
+})
+
+test("an UNARMED 267k session under --idle-floor 300000 is not due — the raised floor still prices the ask", () => {
+  const s = session({ tokens: 267_000, idleMin: 49 })
+  const r = run(s, { idleFloor: 300_000 })
+  assert.equal(r.idle.due, false)
+  assert.match(r.idle.reason, /267000 < floor 300000/)
+  assert.equal(r.eligible, false)
+})
+
+test("a STALE marker does not buy the armed floor: the session worked after its handoff, the ask still prices it", () => {
+  const s = session({ tokens: 267_000, idleMin: 49 })
+  arm(s.dir, s.lastAt - 120 * MIN)
+  const r = run(s, { idleFloor: 300_000 })
+  assert.equal(r.idle.due, false)
+  assert.match(r.idle.reason, /267000 < floor 300000/)
+})
+
+test("--armed-idle-floor 0 falls back to --idle-floor, so an existing unit can turn the split off", () => {
+  const s = session({ tokens: 267_000, idleMin: 49 })
+  arm(s.dir, s.lastAt)
+  const r = run(s, { idleFloor: 300_000, armedIdleFloor: 0 })
+  assert.equal(r.idle.due, false)
+  assert.match(r.idle.reason, /267000 < armed floor 300000/)
+})
+
+test("with no flags the armed floor is the package default 200000: an armed 210k session is due", () => {
+  const s = session({ tokens: 210_000, idleMin: 49 })
+  arm(s.dir, s.lastAt)
+  const r = run(s)
+  assert.equal(r.idle.due, true, r.idle.reason)
+  assert.equal(r.eligible, true)
 })
 
 test("--idle-minutes 0 turns the warm-idle trigger off", () => {

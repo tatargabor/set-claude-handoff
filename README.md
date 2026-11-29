@@ -169,7 +169,8 @@ and at most 3 times.
 **Warm-idle rotation**, the second trigger. The harness also compacts an IDLE session by itself
 (*idle compaction*, ≥ 200k tokens, ~54 min after the last request). That is about a third of the
 compactions measured, and no size threshold reaches them. So a session idle for `--idle-minutes`
-(default 48) at ≥ `--idle-floor` tokens (default 200000) is treated like this:
+(default 48) at ≥ `--idle-floor` tokens (default 200000) — or, with a fresh handoff already written, at ≥
+`--armed-idle-floor` tokens (default 200000) — is treated like this:
 - unarmed: it gets the `/handoff` nudge once;
 - armed by its own last act: it is cleared while its prompt cache is still warm;
 - past 54 min: nothing is typed, and `warm-idle missed` is logged once.

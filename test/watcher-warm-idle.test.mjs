@@ -24,7 +24,7 @@ test("AC-2 watcher: an armed 250k session idle 49 min is cleared below the 400k 
 test("AC-3 watcher: a 150k session idle 50 min — nothing typed, the log names the floor", () => {
   const r = runWatcher({ tokens: 150_000, idleMin: 50, marker: true, seconds: 3 })
   assert.deepEqual(r.keys, [], r.log)
-  assert.match(r.log, /warm-idle: 150000 < floor 200000/)
+  assert.match(r.log, /warm-idle: 150000 < armed floor 200000/)
 })
 
 test("AC-4 watcher: unarmed and idle 55 min — nothing typed, and 'warm-idle missed' is logged ONCE over several passes", () => {
@@ -47,7 +47,7 @@ test("--idle-minutes 0: the startup line says warm-idle=off and the armed idle s
   assert.deepEqual(r.keys, [], r.log)
   assert.match(r.log, /watcher started .* warm-idle=off/)
   const on = runWatcher({ tokens: 100_000, seconds: 2 })
-  assert.match(on.log, /watcher started .* warm-idle=on \(48 min, floor 200000\)/)
+  assert.match(on.log, /watcher started .* warm-idle=on \(48 min, floor 200000, armed floor 200000\)/)
 })
 
 test("a warm-idle clear logs what its handoff turn cost and records it for the payback — owner request 2026-11-24: 'can we measure what a handoff costs?'", () => {
