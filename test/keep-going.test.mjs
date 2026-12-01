@@ -39,6 +39,17 @@ test("background tasks running ⇒ the stop is allowed (their notification wakes
   assert.equal(decideStop({ ...base, backgroundTasks: [{ id: "b1" }] }).block, false)
 })
 
+test("B-294: the standing sac inbox watch alone is not background work — the stop is blocked", () => {
+  const watch = { id: "w1", type: "shell", command: "SET_AGENT_NAME=p SET_AGENT_ROOM=a,b /usr/bin/node /x/set-agent-comm/bin/sac.mjs wait --once" }
+  assert.equal(decideStop({ ...base, backgroundTasks: [watch] }).block, true)
+  // the watch beside real work: the real work still decides, and only it is counted
+  const d = decideStop({ ...base, backgroundTasks: [watch, { id: "b1", command: "npm test" }] })
+  assert.equal(d.block, false)
+  assert.match(d.why, /^1 background task/)
+  // a command that merely mentions sac is real work
+  assert.equal(decideStop({ ...base, backgroundTasks: [{ id: "b2", command: "sac send --room x hello" }] }).block, false)
+})
+
 test("the kill switch always allows the stop", () => {
   assert.equal(decideStop({ ...base, killed: ".no-keepgoing" }).block, false)
 })
