@@ -20,7 +20,7 @@ export const WORKING_SCREEN = "\\xe2\\x9c\\xbb Wibbling\\xe2\\x80\\xa6 \\n" + ID
 
 export function runWatcher({ tokens, idleMin = null, marker = false, markerAgeMin = null, nudgeRecord = null, nudgeRecordAgeMin = null,
   screen = IDLE_SCREEN, extraArgs = [], seconds = 5, mutate = null, prefillLogBytes = 0, staleLog1 = false, watcherTmpUnwritable = false, termWatcherOnly = false, noPane = false, noFleetClient = false, fleetViaBin = false, gateDirWithoutCost = false,
-  startedAtMin = 120, wiredAtMin = null, wiredStamp = null, excluded = null, gateBody = null, env = {} }) {
+  startedAtMin = 120, wiredAtMin = null, wiredStamp = null, excluded = null, gateBody = null, env = {}, screenFromFile = false }) {
   const base = mkdtempSync(join(tmpdir(), "watch-harness-"))
   const home = join(base, "home"), proj = join(base, "proj"), bin = join(base, "bin")
   // A temp dir the WATCHER cannot create its no-dedupe dir in (chmod 555 blocks a non-root writer;
@@ -58,6 +58,9 @@ export function runWatcher({ tokens, idleMin = null, marker = false, markerAgeMi
     const at = markerAgeMin != null ? new Date(Date.now() - markerAgeMin * 60_000) : lastAt != null ? new Date(lastAt) : null
     if (at) utimesSync(m, at, at)
   }
+  // screenFromFile: the pane renders <base>/screen, so a mutate snippet can change what the
+  // watcher sees mid-run (set-core B-308: an input row drawn only after the continue's first look).
+  if (screenFromFile) writeFileSync(join(base, "screen"), screen)
   const keys = join(base, "keys.log")
   const logPath = join(hd, "auto-clear.log")
   if (prefillLogBytes > 0) writeFileSync(logPath, "x".repeat(prefillLogBytes))
@@ -65,7 +68,7 @@ export function runWatcher({ tokens, idleMin = null, marker = false, markerAgeMi
   writeFileSync(join(bin, "tmux"), `#!/usr/bin/env bash
 case "$1" in
   list-panes) ${noPane ? ":" : `printf '%s\\tfake:0.0\\n' ${PID}`} ;;
-  capture-pane) printf '${screen}' ;;
+  capture-pane) ${screenFromFile ? `printf "$(cat '${join(base, "screen")}')"` : `printf '${screen}'`} ;;
   send-keys) shift; printf '%s\\n' "$*" >> "${keys}" ;;
 esac
 exit 0
