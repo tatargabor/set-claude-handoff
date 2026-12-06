@@ -227,6 +227,15 @@ unarmed, and the watcher refused to clear it every minute while the session sat 
 <Separated. "Waiting on a user decision" and "agent work remains" are different things,
  and the successor handles them differently.>
 
+<Every wait the thread parks on gets a line of its own in this shape — prose like "asked the
+ desk to start it" cannot be measured after a /clear, and a successor re-arms it blindly:
+ WAIT: <kind> <id> — <what it is for> — check: <the command that shows whether it is still open>
+ kind: `engagement` (a fleet request id), `pid`, `bus` (room + the ts of the message asked),
+ `task` (a background task id + where its output lands), `human` (a question to the owner).
+ A wait already answered when you write this is NOT a wait: write what the answer said, and the
+ next step it unblocks, instead. Measured 2026-12-05 (set-core B-311): an answer read at 20:09,
+ a handoff at 20:45 that still said "asked … to start it", and the reloaded session idled ~2 h.>
+
 ## 4. What this round measured / changed
 
 <With commit SHAs (from `git log`) and measured numbers.>
@@ -317,7 +326,9 @@ blocked, say so — do not adopt another.
 
 Read it, then **run the §0 probes** and **state the measured state**, not what the file says —
 the file is the *last* truth, the command is the *current* one. If they disagree, that itself is
-a finding. Remember the ID: if you later write a handoff again, update **this** one.
+a finding. Run every `WAIT:` line's own `check:` command before you re-arm
+anything: an answer read before the clear no longer shows as unread, and a background task the
+cleared session started never notifies you. A wait that is over is work again. Remember the ID: if you later write a handoff again, update **this** one.
 
 If the session has the agent-comm `focus` tool, update it (Phase 4b): `handoff <ID> loaded —
 continuing <slug>` — so the fleet view shows the thread was picked up, not that it is still
