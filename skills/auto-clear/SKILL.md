@@ -183,6 +183,11 @@ passes the same number as `--idle-floor`.
 
 ## Background agents: compact, not clear
 
+**A running background agent is never cleared (default).** An Agent, fork or Workflow launched in the background
+with no completion notification in the transcript refuses the clear: at the size threshold, with a fresh handoff,
+idle and not opted out, the watcher types `/compact`; below it, it waits. Plain background bash does not count.
+The gate's `--background-agents-block false` turns this off. The rest of this section is the separate, wider opt-in.
+
 Measured 2026-11-23 on 2.1.330: background bash tasks and background subagents SURVIVE a `/clear` and notify
 the fresh session (`docs/investigations/2026-11-23-background-survival-rerun.md` in the package), so
 `--background-work-blocks` defaults to false. The compact path below acts only when the block is switched

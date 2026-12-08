@@ -369,11 +369,17 @@ fi
 # Every worktree of DIR is a legitimate session cwd — and each tree gates from ITS OWN
 # .set/handoff (9.1). The main tree is first; worktree enumeration failing (plain dir, no
 # git) leaves the main tree alone, which is the pre-9.1 behavior.
-WORKTREES="$DIR"
-while IFS= read -r wt; do
-  [ -n "$wt" ] && [ "$wt" != "$DIR" ] && WORKTREES="$WORKTREES
+# Listed again on every pass (B-367, measured 2026-12-07): a list built once never saw a worktree
+# created later, so its session sat at 414k with an armed handoff and was never cleared.
+list_worktrees() {
+  local wt
+  WORKTREES="$DIR"
+  while IFS= read -r wt; do
+    [ -n "$wt" ] && [ "$wt" != "$DIR" ] && WORKTREES="$WORKTREES
 $wt"
-done < <(git -C "$DIR" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
+  done < <(git -C "$DIR" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
+}
+list_worktrees
 
 tree_of() { printf '%s\n' "$WORKTREES" | grep -Fx "$1"; }
 
@@ -953,6 +959,7 @@ heartbeat() {
 
 while :; do
   log_rotate
+  list_worktrees
   heartbeat
   payback_check
   for rec in "$HOME"/.claude/sessions/*.json; do
@@ -973,6 +980,11 @@ while :; do
       EFF_AFTER="$WIRED_MS"
       wired_here=$(wired_ms_of "$tree")
       [ -n "$wired_here" ] && EFF_AFTER="$wired_here"
+      # A worktree added after the start check with a corrupt stamp: never read as "no filter".
+      if [ -z "$wired_here" ] && [ -f "$tree/.set/handoff/.reload-wired-at" ]; then
+        no_log_due "${sid}stamp" corrupt && log "skip  $sid  wiring stamp is not a parseable date: $tree/.set/handoff/.reload-wired-at"
+        continue
+      fi
     fi
     if [ -n "$EFF_AFTER" ]; then
       started=$(jq -r '.startedAt // 0' "$rec" 2>/dev/null)
@@ -1038,12 +1050,12 @@ while :; do
           log "skip  $sid  warm-idle waits: fleet agent $label is not idle (no Escape for an idle rotation)"
           continue
         fi
-        if ! stop_turn turn_owner presence_owner esc_owner "$label"; then
-          log "skip  $sid  turn=$(turn_owner "$label") presence=$(presence_owner "$label") on fleet agent $label after one Escape — not typing this pass"
+        if [ "$DRY" = "1" ]; then
+          log "dry   $sid  ELIGIBLE (presence ok, turn=$(turn_owner "$label")) — would owner-write $CMD to fleet agent $label"
           continue
         fi
-        if [ "$DRY" = "1" ]; then
-          log "dry   $sid  ELIGIBLE (presence ok, turn stopped) — would owner-write $CMD to fleet agent $label"
+        if ! stop_turn turn_owner presence_owner esc_owner "$label"; then
+          log "skip  $sid  turn=$(turn_owner "$label") presence=$(presence_owner "$label") on fleet agent $label after one Escape — not typing this pass"
           continue
         fi
         if ! why=$(disk_ok "$tree"); then
@@ -1093,12 +1105,12 @@ while :; do
       log "skip  $sid  warm-idle waits: pane $pane is not idle (no Escape for an idle rotation)"
       continue
     fi
-    if ! stop_turn turn_tmux presence_tmux esc_tmux "$pane"; then
-      log "skip  $sid  turn=$(turn_tmux "$pane") presence=$(presence_tmux "$pane") in pane $pane after one Escape — not typing this pass"
+    if [ "$DRY" = "1" ]; then
+      log "dry   $sid  ELIGIBLE (presence ok, turn=$(turn_tmux "$pane")) — would $CMD pane $pane"
       continue
     fi
-    if [ "$DRY" = "1" ]; then
-      log "dry   $sid  ELIGIBLE (presence ok, turn stopped) — would $CMD pane $pane"
+    if ! stop_turn turn_tmux presence_tmux esc_tmux "$pane"; then
+      log "skip  $sid  turn=$(turn_tmux "$pane") presence=$(presence_tmux "$pane") in pane $pane after one Escape — not typing this pass"
       continue
     fi
     if ! why=$(disk_ok "$tree"); then
