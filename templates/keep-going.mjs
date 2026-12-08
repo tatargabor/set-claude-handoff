@@ -35,7 +35,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { readTokens, session8, markerFreshness, tailLines, DEFAULT_THRESHOLD } from "./clear-gate.mjs"
+import { readTokens, session8, markerFreshness, tailLines, isFleetWorker, DEFAULT_THRESHOLD } from "./clear-gate.mjs"
 
 // threshold: the clear-gate's own default (400k, owner decision 2026-11-23) — keep the two equal.
 // threshold: the gate's own constant, imported, so the two cannot drift apart (they did: consumer
@@ -46,7 +46,9 @@ export const DEFAULTS = { threshold: DEFAULT_THRESHOLD, max: 40, markerFreshMs: 
 // `WAITING ON:` line — a real external wait, not a reason to keep working. Without it here the
 // hook would block that stop and the parked session would be told to "continue with the next
 // step" of work nobody asked for.
-const STOP_MARK = /^[\s>*_`-]*(NEED INPUT|ALL DONE|WAITING ON)\s*:/im
+// WAITING ON is case-SENSITIVE (review 2026-11-29): prose like "Waiting on: the agent" ended
+// keep-going. It also never skips the handoff demand below.
+const STOP_MARK = /^[\s>*_`-]*([Nn][Ee][Ee][Dd] [Ii][Nn][Pp][Uu][Tt]|[Aa][Ll][Ll] [Dd][Oo][Nn][Ee]|WAITING ON)\s*:/m
 
 // B-311 (set-core register; measured 2026-12-05 in a consumer, ported from its vendored copy): a
 // `WAITING ON:` that names a fleet engagement id or a pid is checked before the stop goes through.
@@ -181,7 +183,9 @@ export function decideStop({ message, backgroundTasks = [], tokens, markerAgeMs,
           "If the wait really is still open, end again with `WAITING ON:` (this is asked once).",
       }
     }
-    return { block: false, why: `the message says ${mark[1].toUpperCase()}`, state: st }
+    const unarmedOverLimit = waiting && autoClear && tokens != null && tokens >= o.threshold &&
+      !(markerFresh ?? (markerAgeMs != null && markerAgeMs <= o.markerFreshMs))
+    if (!unarmedOverLimit) return { block: false, why: `the message says ${mark[1].toUpperCase()}`, state: st }
   }
   // The handoff demand exists for the auto-clear watcher to act on. Without one, it would keep a
   // session writing handoffs nobody clears (consumer review 2026-11-08, M5), so only the continue rule runs.
@@ -230,6 +234,10 @@ export const HEARTBEAT_MAX_MS = 10 * 60_000
 export function heartbeatFresh(dir, now = Date.now()) {
   try { return now - statSync(join(dir, ".watcher-alive")).mtimeMs <= HEARTBEAT_MAX_MS } catch { return false }
 }
+/** The watcher's --interactive-threshold, read from its heartbeat; null when it set none. */
+export function heartbeatInteractive(dir) {
+  try { return Number(/interactive-threshold=(\d+)/.exec(readFileSync(join(dir, ".watcher-alive"), "utf8"))?.[1]) || null } catch { return null }
+}
 function handoffDir(ev) { return join(projectDir(ev), ".set", "handoff") }
 
 function context(ev) {
@@ -257,7 +265,9 @@ function context(ev) {
     if (cmd.startsWith("claude ")) excludedResume = cmd
   } catch { /* not excluded */ }
   const excluded = existsSync(excludedPath) ? excludedPath : null
-  return { dir, s8, lines, tokens: tok.tokens, markerAgeMs, markerFresh, killed, autoClear, excluded, excludedResume, statePath: join(dir, `.keepgoing-${s8}.json`) }
+  const interactive = heartbeatInteractive(dir)
+  const threshold = interactive && !isFleetWorker(ev.transcript_path) ? interactive : null
+  return { dir, s8, lines, threshold, tokens: tok.tokens, markerAgeMs, markerFresh, killed, autoClear, excluded, excludedResume, statePath: join(dir, `.keepgoing-${s8}.json`) }
 }
 
 function log(dir, line) {
@@ -282,6 +292,7 @@ async function main(argv) {
     return 0
   }
   const c = context(ev)
+  if (c.threshold) opts.threshold = c.threshold // the watcher's number for this session's class
 
   if (mode === "post") {
     // The exclusion notice FIRST, whatever the context size: the watcher will never act on this

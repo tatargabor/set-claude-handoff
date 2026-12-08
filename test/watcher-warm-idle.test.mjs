@@ -47,7 +47,7 @@ test("--idle-minutes 0: the startup line says warm-idle=off and the armed idle s
   assert.deepEqual(r.keys, [], r.log)
   assert.match(r.log, /watcher started .* warm-idle=off/)
   const on = runWatcher({ tokens: 100_000, seconds: 2 })
-  assert.match(on.log, /watcher started .* warm-idle=on \(48 min, floor 200000, armed floor 200000\)/)
+  assert.match(on.log, /watcher started .* warm-idle=on \(48 min, floor 200000, armed floor 250000, never above floor\)/)
 })
 
 test("a warm-idle clear logs what its handoff turn cost and records it for the payback — owner request 2026-11-24: 'can we measure what a handoff costs?'", () => {

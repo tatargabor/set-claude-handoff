@@ -107,12 +107,12 @@ test("a handoff written after a warm-idle nudge is cleared at once, not 48 minut
 // running --idle-floor 300000 — "267055 < floor 300000" for ever — and at the 1 h cache TTL it
 // cold-wrote 267k (×2 weighted ≈ 534k) where clear + idle-continue costs ≈ 160k. The handoff is
 // already written, so the raised floor (which prices the ASK) must not hold an ARMED session.
-test("an ARMED 267k session under a watcher's --idle-floor 300000 is still due: the armed floor 200000 judges it", () => {
+test("an ARMED 267k session under a watcher's --idle-floor 300000 is still due: the armed floor 250000 judges it", () => {
   const s = session({ tokens: 267_000, idleMin: 49 })
   arm(s.dir, s.lastAt)
   const r = run(s, { idleFloor: 300_000 })
   assert.equal(r.idle.due, true, r.idle.reason)
-  assert.match(r.idle.reason, /armed floor 200000/)
+  assert.match(r.idle.reason, /armed floor 250000/)
   assert.equal(r.eligible, true, JSON.stringify(r.gates))
   assert.equal(r.trigger, "warm-idle")
 })
