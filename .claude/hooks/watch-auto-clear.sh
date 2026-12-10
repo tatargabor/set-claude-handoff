@@ -63,8 +63,13 @@
 # Usage:
 #   watch-auto-clear.sh --dir <projectRoot> [--interval SEC] [--threshold N] [--freshness SEC]
 #     [--background-work-blocks true|false] [--started-after ISO] [--gate PATH] [--dry-run]
-#     [--auto-continue PROMPT] [--continue-delay SEC] [--autopilot]
+#     [--auto-continue PROMPT] [--continue-delay SEC] [--continue-wait SEC] [--autopilot]
 #     [--compact-on-background true|false] [--compact-threshold N] [--log-max-kb KB] [--helper-timeout SEC]
+#     [--interactive-threshold N]
+#
+#   --interactive-threshold N   the size trigger of every session that is NOT a fleet worker (owner
+#                 threads, desks); --threshold stays the workers'. Off when omitted. keep-going reads it
+#                 from the watcher's heartbeat, so the two use the same number.
 #
 #   --started-after ISO|wired   drop sessions whose process started before this moment. Omitted:
 #                 no filter (the default since 2026-11-24, see above). `wired` = the tree's wiring
@@ -85,8 +90,8 @@
 #                 waited out (no Escape for a nudge).
 #
 #   --idle-minutes M / --idle-floor N / --armed-idle-floor P   the WARM-IDLE trigger (change
-#                 warm-idle-rotation), defaults 48, 200000 and 200000 in the gate, 0 disables.
-#                 A session with a FRESH handoff is judged against P, not N: its handoff cost is
+#                 warm-idle-rotation), defaults 48, 200000 and 250000 (capped at N) in the gate, 0 disables.
+#                 A session with a FRESH handoff is judged against the lower of P and N: its handoff cost is
 #                 already paid, so a raised N (pricing the ask) must not hold its clear (B-270).
 #                 The runtime compacts an idle 200k+ session by itself at
 #                 ~53.8 min after its last request, a race no size threshold can win. A session idle for M
@@ -124,9 +129,9 @@ ARM_NUDGE="true"; NUDGE_RATIO=""; IDLE_MINUTES=""; IDLE_FLOOR=""; ARMED_IDLE_FLO
 WARM_MISSED=" "   # sessions whose missed warm window was logged (a string set: macOS bash 3.2 has no -A)
 DIR=""; INTERVAL=60; THRESHOLD=""; FRESHNESS=""; BG="false"; AFTER=""; AFTER_GIVEN=0; STAMP_MODE=0; WIRED_MS=""; GATE=""; DRY=0; LOG_MAX_KB=""
 HELPER_TIMEOUT=30
-CONTINUE_PROMPT=""; CONTINUE_DELAY=20; AUTOPILOT=0; COMPACT_BG="false"; COMPACT_THRESHOLD=""
+CONTINUE_PROMPT=""; CONTINUE_DELAY=20; CONTINUE_WAIT=120; AUTOPILOT=0; COMPACT_BG="false"; COMPACT_THRESHOLD=""; INTERACTIVE=""
 COMPACT_CONTINUE="Continue after an automatic /compact (compact-on-background): your background agents are still running and will notify you. Re-read your own handoff file in full, then continue its CURRENT next step - a later UPDATE section supersedes earlier next steps, and a step marked done is never redone. Write a fresh handoff before the context fills again."
-DEFAULT_CONTINUE="Autopilot continue after an automatic /clear (auto-continue): read the reloaded handoff file in full - it is THIS session's own thread. Continue with its CURRENT next step - a later UPDATE section supersedes the original next-steps list, and a step marked done is never redone. A project-level goal or plan file is context, not a work queue: never take over a step or lane another session owns. Stop and wait only at a decision that the thread's recorded human direction does not already answer - ask it on its own line starting with NEED INPUT: so the keep-going hook lets the stop through."
+DEFAULT_CONTINUE="Autopilot continue after an automatic /clear (auto-continue): read the reloaded handoff file in full - it is THIS session's own thread. Continue with its CURRENT next step - a later UPDATE section supersedes the original next-steps list, and a step marked done is never redone. A project-level goal or plan file is context, not a work queue: never take over a step or lane another session owns. A wait the handoff records is a lead, not a fact: before re-arming it, check in THIS turn that it is still open (a fleet engagement with set-fleet-ask --show <id>, a bus answer in the room's history - an answer read before the clear no longer shows as unread -, a pid with ps -p); a background task the cleared session started never notifies this one, so read its output or re-run it. Stop and wait only at a decision that the thread's recorded human direction does not already answer - ask it on its own line starting with NEED INPUT: so the keep-going hook lets the stop through."
 # After a WARM-IDLE clear the session was not working: its turn had ended in a wait. Continuing
 # "the next step" there would start work nobody asked for (owner request 2026-11-24), but ASSERTING
 # "waiting for the user" parked sessions whose handoff waited on a running agent or a bus notice
@@ -137,12 +142,13 @@ DEFAULT_CONTINUE="Autopilot continue after an automatic /clear (auto-continue): 
 # WAITING ON: line, which the fleet does not count as an owner handover (set-core state.py
 # matches only NEED INPUT / ALL DONE) and the keep-going hook lets through. --idle-continue
 # overrides it; `default` selects this text.
-DEFAULT_IDLE_CONTINUE="IDLE WAIT RELOADED - this session was cleared after an idle wait (warm-idle): its last turn had ended in a wait, not in work. Read the reloaded handoff file in full - it is THIS session's own thread, and IT names what the wait was on. Do NOT start any new work; the only acting allowed is re-arming a wait the handoff already records. Reply with one short message whose own first line names the wait, then stop: NEED INPUT: <the open question or decision the handoff puts to the owner> - only when the handoff waits on the owner's answer; or WAITING ON: <the process, fleet agent or bus notice the handoff waits for> - re-arm that wait exactly as the handoff says (check the pid, restart the background watch) before you stop. The fleet counts only NEED INPUT as a handover to the owner; WAITING ON parks this session on its wait, and the keep-going hook lets both markers through."
+DEFAULT_IDLE_CONTINUE="IDLE WAIT RELOADED - this session was cleared after an idle wait (warm-idle): its last turn had ended in a wait, not in work. Read the reloaded handoff file in full - it is THIS session's own thread, and IT names what the wait was on. Do NOT start any new work; the only acting allowed is re-arming a wait the handoff already records. Reply with one short message whose own first line names the wait, then stop: NEED INPUT: <the open question or decision the handoff puts to the owner> - only when the handoff waits on the owner's answer; or WAITING ON: <the process, fleet agent or bus notice the handoff waits for, its id, and the command that showed it still open> - re-arm that wait exactly as the handoff says (restart the background watch) before you stop. VERIFY THE WAIT FIRST: the handoff's wait is a lead, not a fact. Check in this turn that it is still open - a fleet engagement with set-fleet-ask --show <id>, a bus answer in the room's history (an answer read before the clear no longer shows as unread), a pid with ps -p; a background task the cleared session started never notifies this one, so read its output or re-run it. A wait that is already over is not a wait: read its result and continue the handoff's next step that it was blocking. The fleet counts only NEED INPUT as a handover to the owner; WAITING ON parks this session on its wait, and the keep-going hook lets both markers through."
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) DIR="$2"; shift 2;;
     --interval) INTERVAL="$2"; shift 2;;
     --threshold) THRESHOLD="$2"; shift 2;;
+    --interactive-threshold) INTERACTIVE="$2"; shift 2;;
     --freshness) FRESHNESS="$2"; shift 2;;
     --background-work-blocks) BG="$2"; shift 2;;
     --started-after) if [ "$2" = "wired" ]; then STAMP_MODE=1; else AFTER="$2"; AFTER_GIVEN=1; fi; shift 2;;
@@ -150,6 +156,7 @@ while [ $# -gt 0 ]; do
     --auto-continue) CONTINUE_PROMPT="$2"; shift 2;;
     --idle-continue) IDLE_CONTINUE_PROMPT="$2"; shift 2;;
     --continue-delay) CONTINUE_DELAY="$2"; shift 2;;
+    --continue-wait) CONTINUE_WAIT="$2"; shift 2;;
     --autopilot) AUTOPILOT=1; shift;;
     --compact-on-background) COMPACT_BG="$2"; shift 2;;
     --compact-threshold) COMPACT_THRESHOLD="$2"; shift 2;;
@@ -368,11 +375,17 @@ fi
 # Every worktree of DIR is a legitimate session cwd — and each tree gates from ITS OWN
 # .set/handoff (9.1). The main tree is first; worktree enumeration failing (plain dir, no
 # git) leaves the main tree alone, which is the pre-9.1 behavior.
-WORKTREES="$DIR"
-while IFS= read -r wt; do
-  [ -n "$wt" ] && [ "$wt" != "$DIR" ] && WORKTREES="$WORKTREES
+# Listed again on every pass (B-367, measured 2026-12-07): a list built once never saw a worktree
+# created later, so its session sat at 414k with an armed handoff and was never cleared.
+list_worktrees() {
+  local wt
+  WORKTREES="$DIR"
+  while IFS= read -r wt; do
+    [ -n "$wt" ] && [ "$wt" != "$DIR" ] && WORKTREES="$WORKTREES
 $wt"
-done < <(git -C "$DIR" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
+  done < <(git -C "$DIR" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
+}
+list_worktrees
 
 tree_of() { printf '%s\n' "$WORKTREES" | grep -Fx "$1"; }
 
@@ -422,15 +435,56 @@ fi
 # dir and mv'd into place only while the target still does not exist (the re-check narrows the
 # two-watchers race; both would write equivalent content anyway), and the repair logs the
 # written line once like a first write.
-excluded_record() { # $1 = tree, $2 = sid, $3 = startedAt ms, $4 = effective filter ms → rc 0 always
-  local s8 f tmp
+AGY_SESSIONS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/set-core/agy-sessions"
+
+# Resolve the per-PID session record across Claude Code and Antigravity (`agy`).
+session_record_for_pid() { # $1 = pid → path or empty
+  [ -n "${1:-}" ] || return 0
+  if [ -f "$HOME/.claude/sessions/$1.json" ]; then
+    printf '%s' "$HOME/.claude/sessions/$1.json"
+  elif [ -f "$AGY_SESSIONS_DIR/$1.json" ]; then
+    printf '%s' "$AGY_SESSIONS_DIR/$1.json"
+  fi
+}
+
+# Resolve a session record's transcript path across Claude Code and Antigravity (`agy`).
+transcript_for_record() { # $1 = record json path, $2 = sid, $3 = cwd → path
+  local rec="$1" sid="$2" cwd="$3" harness tp slug
+  harness=$(jq -r '.harness // "claude"' "$rec" 2>/dev/null)
+  if [ "$harness" = "agy" ]; then
+    tp=$(jq -r '.transcriptPath // empty' "$rec" 2>/dev/null)
+    if [ -n "$tp" ] && [ -f "$tp" ]; then printf '%s' "$tp"; return 0; fi
+    local base="$HOME/.gemini/antigravity-cli/brain/$sid/.system_generated/logs"
+    if [ -f "$base/transcript_full.jsonl" ]; then printf '%s' "$base/transcript_full.jsonl"; return 0; fi
+    if [ -f "$base/transcript.jsonl" ]; then printf '%s' "$base/transcript.jsonl"; return 0; fi
+    printf '%s' "${tp:-$base/transcript_full.jsonl}"
+    return 0
+  fi
+  slug=$(printf '%s' "$cwd" | sed 's/\//-/g')
+  printf '%s' "$HOME/.claude/projects/$slug/$sid.jsonl"
+}
+
+# Antigravity (`agy`) does not remove its PID record on exit (measured 2026-12-10), so dead PIDs
+# must be skipped before gating to avoid evaluating stale transcripts or recycled PIDs.
+agy_pid_alive() { # $1 = pid
+  [ "${HANDOFF_TEST_ALLOW_DEAD_AGY:-0}" = "1" ] && return 0
+  [ -n "${1:-}" ] || return 1
+  kill -0 "$1" 2>/dev/null || return 1
+  local comm
+  comm=$(ps -o comm= -p "$1" 2>/dev/null | tr -d ' ')
+  case "$comm" in *agy*) return 0;; *) return 1;; esac
+}
+
+excluded_record() { # $1 = tree, $2 = sid, $3 = startedAt ms, $4 = effective filter ms, $5 = harness → rc 0 always
+  local s8 f tmp resume_bin="claude"
+  [ "${5:-claude}" = "agy" ] && resume_bin="agy"
   s8=$(printf '%s' "$2" | tr -cd 'a-zA-Z0-9' | cut -c1-8)
   f="$1/.set/handoff/.excluded-$s8"
   [ -s "$f" ] && return 0
   mkdir -p "$1/.set/handoff" 2>/dev/null
   tmp="$f.tmp.$$"
-  if printf '%s claude --resume %s\nExcluded by the start filter: this process started %s, before --started-after %s — its hook snapshot predates the clear-reload wiring, so a /clear here would reload nothing. Exit and run the resume command on line 1 (same session id, new process, current hooks) to be watched again.\n' \
-      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" "$(ms_to_iso "$3")" "$(ms_to_iso "$4")" > "$tmp" 2>/dev/null \
+  if printf '%s %s --resume %s\nExcluded by the start filter: this process started %s, before --started-after %s — its hook snapshot predates the clear-reload wiring, so a /clear here would reload nothing. Exit and run the resume command on line 1 (same session id, new process, current hooks) to be watched again.\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$resume_bin" "$2" "$(ms_to_iso "$3")" "$(ms_to_iso "$4")" > "$tmp" 2>/dev/null \
       && [ -s "$tmp" ] \
       && { [ -s "$f" ] || mv -f "$tmp" "$f" 2>/dev/null; } \
       && [ -s "$f" ]; then
@@ -644,7 +698,7 @@ cost_log() { # $1 = tree, $2 = cleared sid, $3 = its transcript, $4 = pid
   printf '%s %s %s %s\n' "$4" "$(printf '%s' "$j" | jq -r '.contextBefore // 0')" "$eq" "$(date +%s)" > "$1/.set/handoff/.cost-$s8" 2>/dev/null
 }
 payback_check() { # every pass: a recorded clear whose fresh session has made PAYBACK_REQUESTS requests
-  local t f s8 pid ctx eq at now fresh slug tr j
+  local t f s8 pid ctx eq at now rec fresh cwd tr j
   [ -f "$COST" ] || return 0
   now=$(date +%s)
   while IFS= read -r t; do
@@ -653,13 +707,14 @@ payback_check() { # every pass: a recorded clear whose fresh session has made PA
       s8=${f##*/.cost-}
       read -r pid ctx eq at < "$f" 2>/dev/null
       case "$at" in ''|*[!0-9]*) rm -f "$f"; continue;; esac
-      fresh=$(jq -r '.sessionId // empty' "$HOME/.claude/sessions/$pid.json" 2>/dev/null)
+      rec=$(session_record_for_pid "$pid")
+      fresh=$([ -n "$rec" ] && jq -r '.sessionId // empty' "$rec" 2>/dev/null)
       if [ -z "$fresh" ] || [ $((now - at)) -gt "$PAYBACK_MAX_S" ]; then
         log "payback  $s8  not measured: the fresh session ended or did not reach $PAYBACK_REQUESTS requests within 24 h (handoff cost ≈ $eq)"
         rm -f "$f"; continue
       fi
-      slug=$(jq -r '.cwd // empty' "$HOME/.claude/sessions/$pid.json" 2>/dev/null | sed 's/\//-/g')
-      tr="$HOME/.claude/projects/$slug/$fresh.jsonl"
+      cwd=$(jq -r '.cwd // empty' "$rec" 2>/dev/null)
+      tr=$(transcript_for_record "$rec" "$fresh" "$cwd")
       [ -f "$tr" ] || continue
       j=$(node "$COST" payback "$tr" "$ctx" "$PAYBACK_REQUESTS" 2>/dev/null)
       [ "$(printf '%s' "$j" | jq -r '.savedEquiv // empty' 2>/dev/null)" ] || continue
@@ -720,12 +775,13 @@ PY
 # hand. So: text first, Enter separately, then VERIFY from the pid's own fresh transcript
 # (the runtime record rewrites sessionId on a clear) and re-press Enter up to 3× if needed.
 verify_submitted() { # $1 = pid, $2 = fragment expected in a USER entry of the fresh transcript
-  local sid slug
-  sid=$(jq -r '.sessionId // empty' "$HOME/.claude/sessions/$1.json" 2>/dev/null)
+  local rec sid cwd t
+  rec=$(session_record_for_pid "$1")
+  [ -n "$rec" ] || return 1
+  sid=$(jq -r '.sessionId // empty' "$rec" 2>/dev/null)
   [ -n "$sid" ] || return 1
-  slug=$(jq -r '.cwd // empty' "$HOME/.claude/sessions/$1.json" 2>/dev/null | sed 's/\//-/g')
-  [ -n "$slug" ] || return 1
-  local t="$HOME/.claude/projects/$slug/$sid.jsonl"
+  cwd=$(jq -r '.cwd // empty' "$rec" 2>/dev/null)
+  t=$(transcript_for_record "$rec" "$sid" "$cwd")
   # A whole-file grep confirmed nothing (the 21:25:16Z false confirm matched "auto-continue" in a
   # skill_listing attachment present from birth): only a user STRING entry counts (probe M2 — a
   # queued message leaves no user entry, so a user-string hit is real submission evidence).
@@ -761,8 +817,9 @@ continue_finish() { # $1 = pid, $2 = where (log label), $3 = the text typed, $4.
 # The continuation gate: the FRESH session id (the runtime record rewrites it on a clear) and,
 # under --autopilot, the drift guard's verdict for it (specs: drift-guard). Prints the fresh id.
 continue_gate() { # $1 = pid, $2 = the cleared session id, $3 = tree
-  local fresh verdict
-  fresh=$(jq -r '.sessionId // empty' "$HOME/.claude/sessions/$1.json" 2>/dev/null)
+  local rec fresh verdict
+  rec=$(session_record_for_pid "$1")
+  fresh=$([ -n "$rec" ] && jq -r '.sessionId // empty' "$rec" 2>/dev/null)
   if [ -z "$fresh" ] || [ "$fresh" = "$2" ]; then
     log "CONTINUE held  no fresh session id on pid $1 after the clear of $2"
     return 1
@@ -778,13 +835,38 @@ continue_gate() { # $1 = pid, $2 = the cleared session id, $3 = tree
   printf '%s' "$fresh"
 }
 
+# set-core B-308 (measured 2026-12-01T22:19:01Z on a fleet seat, owner-reported 2026-12-05): the
+# continue was checked ONCE, --continue-delay after the clear. The fresh session's SessionStart
+# chain can run up to 40 s before the TUI draws its input row, so presence read "unknown", the
+# continue was held — and nothing ever retried it: the session loaded its handoff and sat idle
+# until a human came back. Now a missing fresh id or an undrawn input row is waited out, every
+# 10 s for up to --continue-wait seconds (default 120). A row a human is typing in still holds
+# at once: their prompt is the fresh session's first prompt.
+continue_ready() { # $1 = tmux|owner, $2 = pane or label, $3 = pid, $4 = cleared sid; sets CONTINUE_WHY
+  local waited=0 rec fresh state
+  while :; do
+    rec=$(session_record_for_pid "$3")
+    fresh=$([ -n "$rec" ] && jq -r '.sessionId // empty' "$rec" 2>/dev/null)
+    if [ -n "$fresh" ] && [ "$fresh" != "$4" ]; then
+      if [ "$1" = tmux ]; then state=$(presence_tmux "$2"); else state=$(presence_owner "$2"); fi
+      safe_to_type "$state" && { [ "$waited" -gt 0 ] && log "CONTINUE ready  after ${waited}s → $2"; return 0; }
+      if [ "$state" != "unknown" ]; then CONTINUE_WHY="presence=$state — a human is at the keyboard"; return 1; fi
+      CONTINUE_WHY="presence=unknown (no input row drawn) for ${waited}s"
+    else
+      CONTINUE_WHY="no fresh session id on pid $3 after the clear of $4 for ${waited}s"
+    fi
+    [ "$waited" -ge "$CONTINUE_WAIT" ] && return 1
+    sleep 10
+    waited=$((waited + 10))
+  done
+}
+
 continue_tmux() { # $1 = pane, $2 = pid, $3 = cleared sid, $4 = tree
   [ -n "$CONTINUE_PROMPT" ] || return 0
   sleep "$CONTINUE_DELAY"
-  local fresh state
+  local fresh
+  continue_ready tmux "$1" "$2" "$3" || { log "CONTINUE held  $CONTINUE_WHY → pane $1"; return 0; }
   fresh=$(continue_gate "$2" "$3" "$4") || return 0
-  state=$(presence_tmux "$1")
-  safe_to_type "$state" || { log "CONTINUE held  presence=$state in pane $1 — a human is at the keyboard"; return 0; }
   local text; text=$(continue_text "$4" "$3")
   typed "$4" continue "$text" "$fresh" "$2"
   tmux send-keys -t "$1" -l "$text"
@@ -796,10 +878,9 @@ continue_tmux() { # $1 = pane, $2 = pid, $3 = cleared sid, $4 = tree
 continue_owner() { # $1 = fleet label, $2 = pid, $3 = cleared sid, $4 = tree
   [ -n "$CONTINUE_PROMPT" ] || return 0
   sleep "$CONTINUE_DELAY"
-  local fresh state
+  local fresh
+  continue_ready owner "$1" "$2" "$3" || { log "CONTINUE held  $CONTINUE_WHY → fleet agent $1"; return 0; }
   fresh=$(continue_gate "$2" "$3" "$4") || return 0
-  state=$(presence_owner "$1")
-  safe_to_type "$state" || { log "CONTINUE held  presence=$state on fleet agent $1 — a human is at the keyboard"; return 0; }
   local text; text=$(continue_text "$4" "$3")
   typed "$4" continue "$text" "$fresh" "$2"
   fleet_write "$1" "$text" || { log "CONTINUE FAILED  owner-write of the prompt to $1"; return 0; }
@@ -847,7 +928,7 @@ pane_of_pid() {
   local pp loc
   while IFS=$'\t' read -r pp loc; do
     if is_descendant "$1" "$pp"; then printf '%s' "$loc"; return 0; fi
-  done < <(tmux list-panes -a -F '#{pane_pid}\t#{session_name}:#{window_index}.#{pane_index}' 2>/dev/null)
+  done < <(tmux list-panes -a -F $'#{pane_pid}\t#{session_name}:#{window_index}.#{pane_index}' 2>/dev/null)
 }
 
 # Arm nudge (--arm-nudge): the gate's `.nudge.due` names an idle, unarmed session at ≥ nudge-ratio ×
@@ -914,7 +995,7 @@ is_descendant() {
 if [ "$AFTER_GIVEN" = "1" ]; then AFTER_LABEL="$AFTER"
 elif [ "$STAMP_MODE" = "1" ]; then AFTER_LABEL="wired${WIRED_MS:+ $(ms_to_iso "$WIRED_MS")}"
 else AFTER_LABEL="any"; fi
-log "watcher started dir=$DIR interval=${INTERVAL}s threshold=${THRESHOLD:-default} bg-blocks=$BG started-after=$AFTER_LABEL dry-run=$DRY auto-continue=$([ -n "$CONTINUE_PROMPT" ] && echo on || echo off) autopilot=$([ "$AUTOPILOT" = "1" ] && echo on || echo off) compact-on-background=$([ "$COMPACT_BG" = "true" ] && echo "on (≥ ${COMPACT_THRESHOLD:-default})" || echo off) arm-nudge=$([ "$ARM_NUDGE" = "true" ] && echo "on (ratio ${NUDGE_RATIO:-default})" || echo off) warm-idle=$([ "${IDLE_MINUTES:-48}" = "0" ] || [ "${IDLE_FLOOR:-200000}" = "0" ] && echo off || echo "on (${IDLE_MINUTES:-48} min, floor ${IDLE_FLOOR:-200000}, armed floor ${ARMED_IDLE_FLOOR:-200000})") helper-timeout=$([ "$HELPER_TIMEOUT" = "0" ] && echo "OFF (unbounded)" || echo "${HELPER_TIMEOUT}s via ${TIMEOUT_BIN:-watchdog}")"
+log "watcher started dir=$DIR interval=${INTERVAL}s threshold=${THRESHOLD:-default}${INTERACTIVE:+ interactive-threshold=$INTERACTIVE} bg-blocks=$BG started-after=$AFTER_LABEL dry-run=$DRY auto-continue=$([ -n "$CONTINUE_PROMPT" ] && echo on || echo off) autopilot=$([ "$AUTOPILOT" = "1" ] && echo on || echo off) compact-on-background=$([ "$COMPACT_BG" = "true" ] && echo "on (≥ ${COMPACT_THRESHOLD:-default})" || echo off) arm-nudge=$([ "$ARM_NUDGE" = "true" ] && echo "on (ratio ${NUDGE_RATIO:-default})" || echo off) warm-idle=$([ "${IDLE_MINUTES:-48}" = "0" ] || [ "${IDLE_FLOOR:-200000}" = "0" ] && echo off || echo "on (${IDLE_MINUTES:-48} min, floor ${IDLE_FLOOR:-200000}, armed floor ${ARMED_IDLE_FLOOR:-250000}, never above floor)") helper-timeout=$([ "$HELPER_TIMEOUT" = "0" ] && echo "OFF (unbounded)" || echo "${HELPER_TIMEOUT}s via ${TIMEOUT_BIN:-watchdog}")"
 # Heartbeat, every pass, in every watched tree that has a handoff dir (the main tree always). keep-going
 # reads it to know a watcher acts on its handoff demand when no per-repo watcher file exists. Only the
 # mtime counts; the body names who wrote it.
@@ -922,17 +1003,23 @@ heartbeat() {
   local t
   mkdir -p "$DIR/.set/handoff" 2>/dev/null
   while IFS= read -r t; do
-    [ -d "$t/.set/handoff" ] && printf '%s %ss %s\n' "$$" "$INTERVAL" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$t/.set/handoff/.watcher-alive" 2>/dev/null
+    [ -d "$t/.set/handoff" ] && printf '%s %ss %s%s\n' "$$" "$INTERVAL" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${INTERACTIVE:+ interactive-threshold=$INTERACTIVE}" > "$t/.set/handoff/.watcher-alive" 2>/dev/null
   done <<< "$WORKTREES"
   return 0
 }
 
 while :; do
   log_rotate
+  list_worktrees
   heartbeat
   payback_check
-  for rec in "$HOME"/.claude/sessions/*.json; do
+  for rec in "$HOME"/.claude/sessions/*.json "$AGY_SESSIONS_DIR"/*.json; do
     [ -f "$rec" ] || continue
+    harness=$(jq -r '.harness // "claude"' "$rec" 2>/dev/null)
+    rec_pid=$(jq -r '.pid // empty' "$rec" 2>/dev/null)
+    if [ "$harness" = "agy" ]; then
+      agy_pid_alive "$rec_pid" || continue
+    fi
     sid=$(jq -r '.sessionId // empty' "$rec" 2>/dev/null) || continue
     cwd=$(jq -r '.cwd // empty' "$rec" 2>/dev/null)
     tree=$(tree_of "$cwd")
@@ -949,19 +1036,24 @@ while :; do
       EFF_AFTER="$WIRED_MS"
       wired_here=$(wired_ms_of "$tree")
       [ -n "$wired_here" ] && EFF_AFTER="$wired_here"
+      # A worktree added after the start check with a corrupt stamp: never read as "no filter".
+      if [ -z "$wired_here" ] && [ -f "$tree/.set/handoff/.reload-wired-at" ]; then
+        no_log_due "${sid}stamp" corrupt && log "skip  $sid  wiring stamp is not a parseable date: $tree/.set/handoff/.reload-wired-at"
+        continue
+      fi
     fi
     if [ -n "$EFF_AFTER" ]; then
-      started=$(jq -r '.startedAt // 0' "$rec" 2>/dev/null)
+      started=$(jq -r '.startedAt // .updatedAt // 0' "$rec" 2>/dev/null)
       if [ "${started:-0}" -ge "$EFF_AFTER" ] 2>/dev/null; then :; else
-        excluded_record "$tree" "$sid" "$started" "$EFF_AFTER"
+        excluded_record "$tree" "$sid" "$started" "$EFF_AFTER" "$harness"
         continue
       fi
     fi
     included_cleanup "$tree" "$sid" "$EFF_AFTER"
-    slug=$(printf '%s' "$cwd" | sed 's/\//-/g')
-    transcript="$HOME/.claude/projects/$slug/$sid.jsonl"
-    gate_args=(--session "$sid" --transcript "$transcript" --dir "$tree/.set/handoff" --json --background-work-blocks "$BG")
+    transcript=$(transcript_for_record "$rec" "$sid" "$cwd")
+    gate_args=(--session "$sid" --transcript "$transcript" --dir "$tree/.set/handoff" --json --background-work-blocks "$BG" --harness "$harness")
     [ -n "$THRESHOLD" ] && gate_args+=(--threshold "$THRESHOLD")
+    [ -n "$INTERACTIVE" ] && gate_args+=(--interactive-threshold "$INTERACTIVE")
     [ -n "$FRESHNESS" ] && gate_args+=(--freshness "$FRESHNESS")
     [ "$COMPACT_BG" = "true" ] && gate_args+=(--compact-on-background true)
     [ -n "$COMPACT_THRESHOLD" ] && gate_args+=(--compact-threshold "$COMPACT_THRESHOLD")
@@ -993,7 +1085,7 @@ while :; do
     pane=""; pane_pid=$(jq -r '.pid // empty' "$rec" 2>/dev/null)
     while IFS=$'\t' read -r pp loc; do
       if is_descendant "$pane_pid" "$pp"; then pane="$loc"; break; fi
-    done < <(tmux list-panes -a -F '#{pane_pid}\t#{session_name}:#{window_index}.#{pane_index}' 2>/dev/null)
+    done < <(tmux list-panes -a -F $'#{pane_pid}\t#{session_name}:#{window_index}.#{pane_index}' 2>/dev/null)
     if [ -z "$pane" ]; then
       label="$(fleet_label_for_pid "$pane_pid")"
       if [ -n "$label" ]; then
@@ -1014,12 +1106,12 @@ while :; do
           log "skip  $sid  warm-idle waits: fleet agent $label is not idle (no Escape for an idle rotation)"
           continue
         fi
-        if ! stop_turn turn_owner presence_owner esc_owner "$label"; then
-          log "skip  $sid  turn=$(turn_owner "$label") presence=$(presence_owner "$label") on fleet agent $label after one Escape — not typing this pass"
+        if [ "$DRY" = "1" ]; then
+          log "dry   $sid  ELIGIBLE (presence ok, turn=$(turn_owner "$label")) — would owner-write $CMD to fleet agent $label"
           continue
         fi
-        if [ "$DRY" = "1" ]; then
-          log "dry   $sid  ELIGIBLE (presence ok, turn stopped) — would owner-write $CMD to fleet agent $label"
+        if ! stop_turn turn_owner presence_owner esc_owner "$label"; then
+          log "skip  $sid  turn=$(turn_owner "$label") presence=$(presence_owner "$label") on fleet agent $label after one Escape — not typing this pass"
           continue
         fi
         if ! why=$(disk_ok "$tree"); then
@@ -1069,12 +1161,12 @@ while :; do
       log "skip  $sid  warm-idle waits: pane $pane is not idle (no Escape for an idle rotation)"
       continue
     fi
-    if ! stop_turn turn_tmux presence_tmux esc_tmux "$pane"; then
-      log "skip  $sid  turn=$(turn_tmux "$pane") presence=$(presence_tmux "$pane") in pane $pane after one Escape — not typing this pass"
+    if [ "$DRY" = "1" ]; then
+      log "dry   $sid  ELIGIBLE (presence ok, turn=$(turn_tmux "$pane")) — would $CMD pane $pane"
       continue
     fi
-    if [ "$DRY" = "1" ]; then
-      log "dry   $sid  ELIGIBLE (presence ok, turn stopped) — would $CMD pane $pane"
+    if ! stop_turn turn_tmux presence_tmux esc_tmux "$pane"; then
+      log "skip  $sid  turn=$(turn_tmux "$pane") presence=$(presence_tmux "$pane") in pane $pane after one Escape — not typing this pass"
       continue
     fi
     if ! why=$(disk_ok "$tree"); then

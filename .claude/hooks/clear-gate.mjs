@@ -43,6 +43,9 @@
  *                   DECLARE no background work via BACKGROUND_NONE_PATTERN; unresolvable ⇒
  *                   blocked (an unreadable declaration is not a "none"). The gate never looks
  *                   at processes — only at that declaration.
+ *                   ON by default since B-330, independent of the above: a background AGENT (Agent,
+ *                   fork, Workflow) with no completion notification in the transcript refuses the
+ *                   clear. `--background-agents-block false` turns it off.
  *   Clear request — `.clear-request-<session8>` (or `.clear-request-any`, whichever session of the
  *                   tree is eligible first) in the handoff dir: JSON {"next","from","at"}. A valid
  *                   request (parses, non-empty `next`, younger than the request TTL) whose `next`
@@ -67,7 +70,9 @@
  *                   compactions, every one under 250k). The verdict's `idle` {due, minutes, floor,
  *                   late, reason} is due for a session that meets all of these:
  *                   · its turn has ended;
- *                   · it is at ≥ --idle-floor tokens (default 200 000, the runtime's own floor);
+ *                   · it is at ≥ --idle-floor tokens (default 200 000, the runtime's own floor) — or,
+ *                     when its marker is FRESH (the handoff is already written and paid for), at
+ *                     ≥ min(--armed-idle-floor, --idle-floor) (default 250 000; 0 falls back to --idle-floor);
  *                   · it is not opted out;
  *                   · either it has been idle for ≥ --idle-minutes (default 48) but < 54, or it
  *                     answered a warm-idle nudge (its marker is newer than the record).
@@ -83,13 +88,14 @@
  *                   cannot disable the watcher, a marker file can.
  *
  * Usage:
- *   node clear-gate.mjs [--session <id>] [--threshold N] [--freshness SEC]
+ *   node clear-gate.mjs [--session <id>] [--threshold N] [--interactive-threshold N] [--freshness SEC]
  *        [--dir <handoffDir>] [--transcript <path>] [--tokens-file <path>] [--json] [--dry-run]
  *        [--compact-on-background true|false] [--compact-threshold N]
  *        [--request-ttl SEC] [--request-window SEC] [--nudge-ratio R]
- *        [--idle-minutes M] [--idle-floor N]
- *   The verdict's `action` is `clear` (all gates hold), `compact` (opt-in: only background work refuses
- *   the clear; the session keeps its agents) or null.
+ *        [--idle-minutes M] [--idle-floor N] [--armed-idle-floor N]
+ *   The verdict's `action` is `clear` (all gates hold), `compact` (only background work refuses the
+ *   clear, so the session keeps it: by default for a running agent at the size threshold, otherwise
+ *   opt-in) or null.
  *   A hook-style JSON on stdin (session_id, transcript_path, cwd) is also accepted.
  *
  * Exit code is 0 whenever the evaluation itself ran (eligible or not); 2 on usage/setup error.
@@ -136,6 +142,86 @@ export const DEFAULT_COMPACT_THRESHOLD = 400_000
 // Background work survives /clear on 2.1.330 (measured 2026-11-23) — blocking on it is opt-in.
 export const DEFAULT_BACKGROUND_WORK_BLOCKS = false
 const BACKGROUND_NONE_PATTERN = "none left|none running|no (?:background|running)|nem fut(?: semmi)?|nincs(?: futó)? háttér"
+// B-330 (set-core register, owner 2026-12-06): a session with a background AGENT still running is
+// never cleared. The agent survives a /clear (measured 2026-11-23), but the context that launched it
+// does not: its result lands in a session that does not know why it asked. Read from the transcript,
+// not from the handoff's prose: a launch record (Claude Agent / fork: `agentId`, Workflow: `taskId`,
+// both `status: async_launched`; agy `invoke_subagent`: GENERIC content naming `Created the following
+// subagent:` + `conversationId`) with no later completion notification or kill/stop for that id. Plain
+// background bash has neither field, so it and the `sac wait` watch stay out (B-294).
+const AGENT_SCAN_CHUNK = 4 << 20
+const NOTIFICATION_ID = /<task-id>([^<\s]+)<\/task-id>/g
+const AGY_SUBAGENT_CREATED = /Created the following subagent:\s*\{[\s\S]*?"conversationId"\s*:\s*"([^"]+)"/
+const AGY_MESSAGE_SENDER = /\bsender=([0-9a-f-]{8,})\b/g
+
+/** The text of a record that IS a task notification — never a tool result or a request blob quoting one. */
+function notificationText(e) {
+  const t = e.type === "queue-operation" ? e.content
+    : e.type === "attachment" && e.attachment?.type === "queued_command" ? e.attachment.prompt
+    : e.type === "user" ? e.message?.content
+    : null
+  const s = Array.isArray(t) ? t.map((b) => (b?.type === "text" ? b.text : "")).join("\n") : t
+  return typeof s === "string" && s.includes("<task-notification>") && !s.startsWith("[") ? s : null
+}
+
+/**
+ * Ids of the background agents this transcript launched and has not heard back from. `since` (ms) is the
+ * live process's start: an agent launched by an earlier process died with it and will never notify.
+ * The whole file is read, in chunks: a long-running agent's launch can lie far behind any tail.
+ */
+export function openBackgroundAgents(path, { since = null } = {}) {
+  const open = new Map()
+  const line = (l) => {
+    if (!l.includes("async_launched") && !l.includes("<task-id>") && !l.includes('"task_id"') && !l.includes('"resumedAgentId"')
+        && !l.includes("Created the following subagent:") && !l.includes("manage_subagents") && !l.includes("sender=")) return
+    let e; try { e = JSON.parse(l) } catch { return }
+    const r = e.toolUseResult
+    if (r && typeof r === "object") {
+      const launched = r.status === "async_launched" ? r.agentId ?? r.taskId : r.resumedAgentId
+      if (launched) open.set(launched, Date.parse(e.timestamp ?? ""))
+      if (r.task_id) open.delete(r.task_id) // TaskStop
+    }
+    const n = notificationText(e)
+    if (n) for (const m of n.matchAll(NOTIFICATION_ID)) open.delete(m[1])
+    // Antigravity (`agy`) subagents: launched via invoke_subagent (GENERIC content), completed via
+    // SYSTEM_MESSAGE `[Message] ... sender=<id>`, or terminated via manage_subagents kill/kill_all.
+    if (e.type === "GENERIC" && typeof e.content === "string" && e.content.includes("Created the following subagent:")) {
+      const m = AGY_SUBAGENT_CREATED.exec(e.content)
+      if (m) open.set(m[1], Date.parse(e.created_at ?? e.timestamp ?? ""))
+    }
+    if (e.type === "SYSTEM_MESSAGE" && typeof e.content === "string" && e.content.includes("[Message]")) {
+      for (const m of e.content.matchAll(AGY_MESSAGE_SENDER)) open.delete(m[1])
+    }
+    if (e.type === "PLANNER_RESPONSE" && Array.isArray(e.tool_calls)) {
+      for (const tc of e.tool_calls) {
+        if (tc?.name !== "manage_subagents") continue
+        const action = tc.args?.Action
+        if (action === "kill_all") open.clear()
+        else if (action === "kill" && Array.isArray(tc.args?.ConversationIds)) {
+          for (const id of tc.args.ConversationIds) open.delete(id)
+        }
+      }
+    }
+  }
+  let fd
+  try {
+    fd = openSync(path, "r")
+    const buf = Buffer.alloc(AGENT_SCAN_CHUNK)
+    let rest = []
+    for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0;) {
+      let from = 0
+      for (let nl; (nl = buf.indexOf(10, from)) !== -1 && nl < n; from = nl + 1) {
+        line(Buffer.concat([...rest, buf.subarray(from, nl)]).toString("utf8"))
+        rest = []
+      }
+      if (from < n) rest.push(Buffer.from(buf.subarray(from, n)))
+    }
+    if (rest.length) line(Buffer.concat(rest).toString("utf8"))
+  } catch { return [] } // an unreadable transcript already fails the idle gate
+  finally { if (fd != null) closeSync(fd) }
+  return [...open].filter(([, at]) => since == null || !Number.isFinite(at) || at >= since).map(([id]) => id)
+}
+
 // Warm-idle rotation (change warm-idle-rotation, measured 2026-11-23): the runtime's own idle
 // compaction (documented: `idleCompaction`, floor CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS = 200 000)
 // starts at ~53.8 min after the last request and writes its record at ~54.8. A session idle for
@@ -146,6 +232,18 @@ const BACKGROUND_NONE_PATTERN = "none left|none running|no (?:background|running
 // watcher restart, a late pass) to the 400k size path; then any idle ≥ --idle-minutes is due.
 export const DEFAULT_IDLE_MINUTES = 48
 export const DEFAULT_IDLE_FLOOR = 200_000
+// The ARMED floor (2026-11-29, set-core B-270): a session with a FRESH marker has already paid the
+// ~150k a handoff costs, so the reason a watcher raises --idle-floor (do not price the ask before
+// the session is big enough to be worth clearing) does not apply to it. Measured case: a 267k
+// session, marker fresh, idle waiting for a background loop; the watcher's --idle-floor 300000
+// returned "267055 < floor 300000" for ever, and at the 1 h cache TTL it cold-wrote 267k (weighted
+// ×2 ≈ 534k) where a clear + idle-continue costs about 2 × (baseline + handoff) ≈ 160k. The armed
+// path keeps its own floor — the runtime's own idle-compaction floor, under which even a cleared
+// session is not worth reloading. 0 or absent falls back to --idle-floor, so old callers are safe.
+// 250k since 2026-12-08 (set-core's replay of 24 h of sessions, 2026-12-06: an idle-triggered reset
+// does not pay below 250k). It only ever LOWERS --idle-floor: a floor set under it is never raised, so
+// an armed session cannot need a bigger context than an unarmed one.
+export const DEFAULT_ARMED_IDLE_FLOOR = 250_000
 export const IDLE_STOP_MINUTES = 54
 // The nudge record's trigger word: a handoff written after a warm-idle nudge is cleared at once,
 // not another 48 minutes later (the nudge's own turn restarts the idle clock).
@@ -171,6 +269,21 @@ export function idleCompactionSetting({ projectDir, home = process.env.HOME ?? "
     if (typeof v === "boolean") { on = v; source = f }
   }
   return { on, source }
+}
+
+/**
+ * Was this session started by the fleet as a WORKER? Its SessionStart context carries the mandate,
+ * "Mandate: m-<id> (kind: work)". Only the head's attachment records count, so a file or a bus message
+ * quoting a mandate later on does not. Owner threads and desks (`kind: desk`) are not workers.
+ */
+export function isFleetWorker(path, bytes = 512 << 10) {
+  let fd
+  try {
+    fd = openSync(path, "r")
+    const buf = Buffer.alloc(bytes)
+    const lines = buf.subarray(0, readSync(fd, buf, 0, bytes, 0)).toString("utf8").split("\n").slice(0, 40)
+    return lines.some((l) => (l.includes('"type":"attachment"') || l.includes('"type":"SYSTEM_MESSAGE"')) && /Mandate: m-[0-9a-f]+ \(kind: work\)/.test(l))
+  } catch { return false } finally { if (fd != null) closeSync(fd) }
 }
 
 export function session8(sessionId) {
@@ -240,7 +353,7 @@ export function tailLines(path, bytes = TAIL_BYTES) {
   } catch { return null } finally { if (fd != null) closeSync(fd) }
 }
 
-/** Last usage triple in the transcript — the formula context-guard has run in production. */
+/** Last usage triple in the transcript — supports both Claude (`message.usage`) and `agy` (`PLANNER_RESPONSE`). */
 export function tokensFromTranscript(path) {
   try {
     const lines = tailLines(path) ?? []
@@ -250,37 +363,54 @@ export function tokensFromTranscript(path) {
       if (u && (u.input_tokens != null || u.cache_read_input_tokens != null)) {
         return (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0)
       }
+      // Antigravity (`agy`) PLANNER_RESPONSE: input_tokens (uncached) and cache_read_tokens are disjoint
+      // and sum to prompt context size (measured 2026-12-10 in set-core cache_heat.py).
+      if (e?.type === "PLANNER_RESPONSE" && (e.input_tokens != null || e.cache_read_tokens != null)) {
+        return (e.input_tokens ?? 0) + (e.cache_read_tokens ?? 0)
+      }
     }
   } catch { /* unreadable transcript ⇒ unknown */ }
   return null
 }
 
-/**
- * Session start time from the runtime's own records (~/.claude/sessions/<pid>.json).
- * Two measured bugs lived here (fixed 2026-09-13):
- * - the old filter skipped any file whose NAME contains a dot — true of every `<pid>.json` —
- *   so the marker gate's start check NEVER ran (it announced the skip and passed on presence);
- * - a fleet restore restarts the PROCESS but keeps the session id, so matching any single
- *   record is arbitrary. The session's birth is the EARLIEST start among its records: identity
- *   is the id, never the process, and a restored session must not disown its own marker.
- */
-export function sessionStartAt(sessionId) {
-  const dir = join(process.env.HOME ?? "", ".claude", "sessions")
-  if (!existsSync(dir)) return null
+/** Directories holding per-PID session records (Claude Code + Antigravity CLI). */
+export function sessionRecordDirs({ home = process.env.HOME ?? "", xdgDataHome = process.env.XDG_DATA_HOME ?? "" } = {}) {
+  const dirs = []
+  if (home) dirs.push(join(home, ".claude", "sessions"))
+  const dataRoot = xdgDataHome || (home ? join(home, ".local", "share") : "")
+  if (dataRoot) dirs.push(join(dataRoot, "set-core", "agy-sessions"))
+  return dirs
+}
+
+export function sessionStartAt(sessionId, { latest = false, home, xdgDataHome } = {}) {
   let earliest = null
-  for (const f of readdirSync(dir)) {
-    if (!f.endsWith(".json")) continue // skips the <pid>.<hash>.key files too
-    try {
-      const rec = JSON.parse(readFileSync(join(dir, f), "utf8"))
-      if (rec.sessionId === sessionId && Number.isFinite(rec.startedAt)) {
-        earliest = earliest == null ? rec.startedAt : Math.min(earliest, rec.startedAt)
-      }
-    } catch { /* a malformed record is not ours to fix */ }
+  for (const dir of sessionRecordDirs({ home, xdgDataHome })) {
+    if (!existsSync(dir)) continue
+    for (const f of readdirSync(dir)) {
+      if (!f.endsWith(".json")) continue // skips the <pid>.<hash>.key files too
+      try {
+        const rec = JSON.parse(readFileSync(join(dir, f), "utf8"))
+        const ts = Number.isFinite(rec.startedAt) ? rec.startedAt : (rec.harness === "agy" && Number.isFinite(rec.updatedAt) ? rec.updatedAt : null)
+        if (rec.sessionId === sessionId && ts != null) {
+          earliest = earliest == null ? ts : (latest ? Math.max : Math.min)(earliest, ts)
+        }
+      } catch { /* a malformed record is not ours to fix */ }
+    }
   }
   return earliest
 }
 
-/** Idle: no unanswered user message, no tool_use left without its tool_result. */
+/**
+ * The text block the runtime writes when the user interrupts a turn (Esc), with " for tool use"
+ * when the interrupt answered a tool call. It is not a message to answer: the turn is over and the
+ * session waits at its prompt. Read as a user message, it held the idle gate shut for ever
+ * (B-252, measured 2026-11-27 on a consumer session at 421k with an armed handoff).
+ */
+const INTERRUPT_MARKER = /^\[Request interrupted by user( for tool use)?\]\s*$/
+
+const AGY_TYPES = new Set(["USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE"])
+
+/** Idle: no unanswered user message, no tool_use left without its tool_result. Supports Claude and `agy`. */
 export function transcriptIdle(path, window = 200) {
   if (!path || !existsSync(path)) return { idle: false, reason: "transcript missing" }
   let lines
@@ -291,9 +421,43 @@ export function transcriptIdle(path, window = 200) {
   } catch { return { idle: false, reason: "transcript unreadable" } }
   const pending = new Set()
   let last = null
+  let isAgy = false
+  let agyPending = 0
+  let agyLast = null
   for (const line of lines) {
     let e; try { e = JSON.parse(line) } catch { continue }
     const type = e.type
+    if (AGY_TYPES.has(type)) {
+      isAgy = true
+      if (type === "USER_INPUT") {
+        agyPending = 0
+        agyLast = { type: "user" }
+      } else if (type === "PLANNER_RESPONSE") {
+        if (e.status === "CANCELED") {
+          agyPending = 0
+          agyLast = { type: "interrupt" }
+        } else if (e.status && e.status !== "DONE") {
+          agyLast = { type: "running" }
+        } else {
+          const nTools = Array.isArray(e.tool_calls) ? e.tool_calls.length : 0
+          if (nTools > 0) {
+            agyPending = nTools
+            agyLast = { type: "tools" }
+          } else {
+            agyPending = 0
+            agyLast = { type: "assistant-text" }
+          }
+        }
+      } else if (type === "GENERIC") {
+        if (e.status === "DONE" || e.status === "ERROR" || e.status === "CANCELED") {
+          if (agyPending > 0) agyPending--
+        }
+      } else if (type === "SYSTEM_MESSAGE" && typeof e.content === "string" && e.content.includes("[Message]")) {
+        // An incoming background task / subagent notification wakes the agent into a new turn.
+        agyLast = { type: "system-wake" }
+      }
+      continue
+    }
     if (type === "assistant" && Array.isArray(e.message?.content)) {
       for (const block of e.message.content) {
         if (block?.type === "tool_use") pending.add(block.id)
@@ -303,19 +467,33 @@ export function transcriptIdle(path, window = 200) {
     if (type === "user" && Array.isArray(e.message?.content)) {
       for (const block of e.message.content) {
         if (block?.type === "tool_result") pending.delete(block.tool_use_id)
-        else last = { type: "user" } // an unanswered user message ⇒ mid-turn
+        else if (block?.type === "text" && INTERRUPT_MARKER.test(block.text ?? "")) {
+          // The interrupt ended the turn: a tool call it cut off will never get its result.
+          pending.clear()
+          last = { type: "interrupt" }
+        } else last = { type: "user" } // an unanswered user message ⇒ mid-turn
       }
     }
   }
+  if (isAgy) {
+    if (agyPending > 0) return { idle: false, reason: `tool call(s) awaiting result: ${agyPending}` }
+    if (agyLast?.type === "user") return { idle: false, reason: "user message awaiting response" }
+    if (agyLast?.type === "running") return { idle: false, reason: "planner response still running" }
+    if (agyLast?.type === "tools") return { idle: false, reason: "tool result(s) awaiting assistant response" }
+    if (agyLast?.type === "system-wake") return { idle: false, reason: "background notification awaiting response" }
+    if (agyLast?.type === "interrupt") return { idle: true, reason: "turn interrupted by the user, nothing pending" }
+    return { idle: true, reason: "turn ended, nothing pending" }
+  }
   if (pending.size > 0) return { idle: false, reason: `tool call(s) awaiting result: ${[...pending].length}` }
   if (last?.type === "user") return { idle: false, reason: "user message awaiting response" }
+  if (last?.type === "interrupt") return { idle: true, reason: "turn interrupted by the user, nothing pending" }
   return { idle: true, reason: "turn ended, nothing pending" }
 }
 
 /**
  * When the last assistant record was written (ms), or null. This is the clock the runtime's idle
  * compaction runs on (the age of the last request), so the warm-idle trigger reads it here and not
- * from the process or the pane, which would measure the human.
+ * from the process or the pane, which would measure the human. Supports Claude and `agy`.
  */
 export function lastAssistantAt(path, window = 400) {
   if (!path || !existsSync(path)) return null
@@ -323,8 +501,8 @@ export function lastAssistantAt(path, window = 400) {
   lines = (tailLines(path) ?? []).slice(-window)
   for (let i = lines.length - 1; i >= 0; i--) {
     let e; try { e = JSON.parse(lines[i]) } catch { continue }
-    if (e?.type !== "assistant") continue
-    const t = Date.parse(e.timestamp ?? "")
+    if (e?.type !== "assistant" && e?.type !== "PLANNER_RESPONSE") continue
+    const t = Date.parse(e.timestamp ?? e.created_at ?? "")
     if (Number.isFinite(t)) return t
   }
   return null
@@ -342,9 +520,14 @@ export function lastAssistantAt(path, window = 400) {
  * Whether the marker is FRESH (the handoff was the last act) is the marker gate's business. A due
  * verdict with a stale marker is not eligible, and the nudge asks for a fresh handoff instead.
  */
-export function warmIdleVerdict({ minutesOpt, floor, tokens, turnIdle, turnReason, optoutOk, lastAt, now,
+export function warmIdleVerdict({ minutesOpt, floor, armedFloor, tokens, turnIdle, turnReason, optoutOk, lastAt, now,
   markerMtime, nudgeRecord, runtimeCompacts = true }) {
-  const base = { due: false, minutes: null, floor, late: false }
+  // A FRESH marker (the caller passes markerMtime only then) switches to the armed floor: the
+  // handoff is written, its cost is paid, so the clear does not have to wait for the bigger
+  // --idle-floor that prices the nudge ask. 0 or missing armedFloor falls back to --idle-floor.
+  const armed = markerMtime != null
+  const effFloor = armed && armedFloor > 0 ? Math.min(armedFloor, floor) : floor
+  const base = { due: false, minutes: null, floor: effFloor, late: false }
   if (!(minutesOpt > 0) || !(floor > 0)) return { ...base, reason: "off" }
   const minutes = lastAt == null ? null : Math.round(((now - lastAt) / 60_000) * 10) / 10
   const out = (reason, extra = {}) => ({ ...base, minutes, reason, ...extra })
@@ -353,14 +536,14 @@ export function warmIdleVerdict({ minutesOpt, floor, tokens, turnIdle, turnReaso
   if (!answered && minutes < minutesOpt) return out(`idle ${minutes} min < ${minutesOpt}`)
   if (!turnIdle) return out(`turn not idle: ${turnReason}`)
   if (tokens == null) return out("context size unknown")
-  if (tokens < floor) return out(`${tokens} < floor ${floor}`)
+  if (tokens < effFloor) return out(`${tokens} < ${armed ? "armed floor" : "floor"} ${effFloor}`)
   if (!optoutOk) return out("opted out")
   if (!answered && runtimeCompacts && minutes >= IDLE_STOP_MINUTES) {
     return out(`warm window missed: idle ${minutes} min ≥ ${IDLE_STOP_MINUTES}${markerMtime == null ? " with no armed handoff" : ""} — the runtime's idle compaction is under way; nothing typed`, { late: true })
   }
   return out(answered
-    ? `handoff written after the ${WARM_IDLE} nudge, ${tokens} ≥ floor ${floor}, turn ended`
-    : `idle ${minutes} min ≥ ${minutesOpt}, ${tokens} ≥ floor ${floor}, turn ended`, { due: true })
+    ? `handoff written after the ${WARM_IDLE} nudge, ${tokens} ≥ ${armed ? "armed floor" : "floor"} ${effFloor}, turn ended`
+    : `idle ${minutes} min ≥ ${minutesOpt}, ${tokens} ≥ ${armed ? "armed floor" : "floor"} ${effFloor}, turn ended`, { due: true })
 }
 
 /**
@@ -430,7 +613,12 @@ function markerHandoffBody(dir, markerPath) {
 }
 
 export function evaluate(opts = {}) {
-  const threshold = Number(opts.threshold ?? DEFAULT_THRESHOLD)
+  // Per-class size trigger (set-core replay 2026-12-06), off unless asked: --interactive-threshold
+  // applies to every session that is not a fleet worker; --threshold stays the workers' number.
+  const interactive = Number(opts.interactiveThreshold ?? 0)
+  const threshold = interactive > 0 && !isFleetWorker(opts.transcriptPath)
+    ? interactive
+    : Number(opts.threshold ?? DEFAULT_THRESHOLD)
   const freshnessSec = Number(opts.freshnessSec ?? DEFAULT_FRESHNESS_SEC)
   const dir = resolve(opts.dir ?? ".set/handoff")
   const sessionId = opts.sessionId ?? ""
@@ -478,11 +666,14 @@ export function evaluate(opts = {}) {
   const { fresh: markerFresh, lagSec, markerMtime, lastAt } = markerFreshness({ dir, s8, transcriptPath, windowSec })
   const warm = warmIdleVerdict({
     minutesOpt: Number(opts.idleMinutes ?? DEFAULT_IDLE_MINUTES), floor: Number(opts.idleFloor ?? DEFAULT_IDLE_FLOOR),
+    armedFloor: Number(opts.armedIdleFloor ?? DEFAULT_ARMED_IDLE_FLOOR),
     tokens: tok.tokens, turnIdle: turn.idle, turnReason: turn.reason, optoutOk: optoutEarly,
     lastAt, now, markerMtime: markerFresh ? markerMtime : null, nudgeRecord: records.latest,
     runtimeCompacts: typeof opts.idleCompaction === "boolean"
       ? opts.idleCompaction
-      : idleCompactionSetting({ projectDir: resolve(dir, "..", ".."), home: opts.home ?? process.env.HOME }).on,
+      : opts.harness === "agy"
+        ? false
+        : idleCompactionSetting({ projectDir: resolve(dir, "..", ".."), home: opts.home ?? process.env.HOME }).on,
   })
   const warmDetail = warm.due || warm.late || (warm.minutes != null && warm.minutes >= Number(opts.idleMinutes ?? DEFAULT_IDLE_MINUTES))
     ? `; ${WARM_IDLE}: ${warm.reason}` : ""
@@ -526,6 +717,14 @@ export function evaluate(opts = {}) {
       else bgDetail = `blocked: handoff ${h.name} has no resolvable "none" declaration`
     }
   }
+  // A running background AGENT refuses the clear by default (B-330), whatever the handoff declares.
+  const agents = (opts.backgroundAgentsBlock ?? true) && transcriptPath && existsSync(transcriptPath)
+    ? openBackgroundAgents(transcriptPath, { since: sessionStartAt(sessionId, { latest: true }) })
+    : []
+  if (agents.length) {
+    bgOk = false
+    bgDetail = `blocked: ${agents.length} background agent(s) still running (${agents.slice(0, 5).join(", ")}) — a /clear would drop the context that launched them`
+  }
   add("background", bgOk, bgDetail)
 
   // 5. optout — kill switches, two scopes: `.no-autoclear` in the handoff dir disables the
@@ -546,9 +745,11 @@ export function evaluate(opts = {}) {
   // session's own marker (a fresh handoff), idle, no opt-out, and the compact threshold.
   let action = eligible ? "clear" : null
   const compactThreshold = Number(opts.compactThreshold ?? DEFAULT_COMPACT_THRESHOLD)
-  if (!eligible && opts.compactOnBackground) {
+  if (!eligible && (opts.compactOnBackground || agents.length)) {
     const ok = Object.fromEntries(gates.map((g) => [g.name, g.ok]))
-    const tokOk = tok.tokens != null && tok.tokens >= compactThreshold
+    // A running agent (B-330) compacts by default, but only where a SIZE clear was due; a warm-idle or
+    // requested rotation just waits for the agent. The opt-in keeps its own compact threshold.
+    const tokOk = tok.tokens != null && ((opts.compactOnBackground && tok.tokens >= compactThreshold) || (agents.length > 0 && over))
     if (tokOk && ok.marker && ok.idle && ok.optout && !ok.background) action = "compact"
   }
   // Arm nudge — due when this session has no FRESH marker (none, or a stale one), is idle, not opted
@@ -592,12 +793,14 @@ function main(argv) {
     if (a === "--json" || a === "--dry-run") o.json = a === "--json"
     else if (a === "--session") o.sessionId = argv[++i]
     else if (a === "--threshold") o.threshold = argv[++i]
+    else if (a === "--interactive-threshold") o.interactiveThreshold = argv[++i]
     else if (a === "--freshness") o.freshnessSec = argv[++i]
     else if (a === "--dir") o.dir = argv[++i]
     else if (a === "--transcript") o.transcriptPath = argv[++i]
     else if (a === "--tokens-file") o.tokensFile = argv[++i]
     else if (a === "--background-none-pattern") o.backgroundNonePattern = argv[++i]
     else if (a === "--background-work-blocks") o.backgroundWorkBlocks = argv[++i] === "true"
+    else if (a === "--background-agents-block") o.backgroundAgentsBlock = argv[++i] !== "false"
     else if (a === "--compact-on-background") o.compactOnBackground = argv[++i] !== "false"
     else if (a === "--compact-threshold") o.compactThreshold = argv[++i]
     else if (a === "--request-ttl") o.requestTtlSec = argv[++i]
@@ -605,6 +808,9 @@ function main(argv) {
     else if (a === "--nudge-ratio") o.nudgeRatio = argv[++i]
     else if (a === "--idle-minutes") o.idleMinutes = argv[++i]
     else if (a === "--idle-floor") o.idleFloor = argv[++i]
+    else if (a === "--armed-idle-floor") o.armedIdleFloor = argv[++i]
+    else if (a === "--harness") o.harness = argv[++i]
+    else if (a === "--idle-compaction") o.idleCompaction = argv[++i] === "true"
     else { console.error(`unknown flag: ${a}`); return 2 }
   }
   if (!o.sessionId || !o.transcriptPath) {
